@@ -253,6 +253,13 @@ std::mutex g_display_mutex;
 std::atomic<int>  g_soft_limit_tokens{ 2560 };
 std::atomic<bool> g_audio_thread_running{ false };
 
+// --- 3.16.1. Активная речь пользователя (для guarded audio.clear) ---
+// WHY: main-поток не знает локальное speech_active аудио-потока.
+// Атомик позволяет 23.17 НЕ стирать кольцевой буфер, пока пользователь
+// говорит — иначе начало следующей фразы срезается ("со второго слова").
+// Пишет только аудио-поток, читает main — гонка исключена по построению.
+std::atomic<bool> g_speech_active{ false };
+
 // --- 3.17. Ожидающий запрос в LLaMA от аудио-потока ---
 std::atomic<bool> g_pending_llm_request{ false };
 std::string g_pending_llm_text;
@@ -1238,8 +1245,17 @@ static const std::string k_fallback_persona_en =
     "passed with the message, do not guess.";
 
 // --- 8.2. Whisper-prompt (bias для распознавания, не системный промпт) ---
-static const std::string k_whisper_prompt_ru = "{0}, {1}.";
-static const std::string k_whisper_prompt_en = "A conversation between {0} and {1}.";
+// WHY: prompt — soft-bias декодера Whisper, а не инструкция. Короткий
+// "{0}, {1}." почти не влияет на распознавание. Добавляем типичные
+// короткие реплики и команды диалога — именно они теряются чаще всего
+// ("да", "ну", "стоп", "повтори"). Длина ~40 токенов безопасна:
+// лимит prompt = whisper_n_text_ctx()/2 ≈ 224 токена.
+static const std::string k_whisper_prompt_ru =
+    "{0} и {1} разговаривают. Живой диалог, короткие реплики: "
+    "да, нет, ага, ну, слушай, погоди, стоп, повтори, сброс, погугли.";
+static const std::string k_whisper_prompt_en =
+    "A conversation between {0} and {1}. Short casual replies: "
+    "yes, no, yeah, well, listen, wait, stop, repeat, reset, search.";
 
 // ============================================================================
 // 9. СТРУКТУРА ПАРАМЕТРОВ
@@ -2171,14 +2187,14 @@ static std::string transcribe(
     wparams.print_timestamps = false;
     wparams.no_timestamps = true;
     wparams.translate = translate;
-    // WHY: no_context = true ОТКЛЮЧАЕТ использование предыдущего текста
-    // как prompt. carry_initial_prompt = true (ниже) ПЕРЕДАЁТ prompt
-    // в следующий вызов. Они конфликтуют: no_context = true может
-    // игнорировать prompt_tokens, и Whisper галлюцинирует без контекста.
-    // single_segment = true уже ограничивает сегмент — no_context не нужен.
-    // Для универсальности (Saiga/Gemma/Mistral) оставляем контекст:
-    // carry_initial_prompt работает, prompt_tokens учитывается.
-    wparams.no_context = false;
+    // WHY: no_context = true — каждая реплика распознаётся НЕЗАВИСИМО.
+    // В диалоге фразы не связаны грамматически: past-контекст только вредит
+    // (Whisper дописывает хвост прошлой реплики к новой, галлюцинирует).
+    // Главное: мусорные сегменты и warmup больше НЕ отравляют prompt_past.
+    // Старый комментарий был ошибочен: по whisper.h no_context отключает
+    // ТОЛЬКО past transcription, а prompt_tokens (bias имён) — это initial
+    // prompt, он применяется при каждом вызове независимо от no_context.
+    wparams.no_context = true;
     wparams.single_segment = true;
     wparams.token_timestamps = false;
     // WHY: suppress_blank = false. При true Whisper подавлял начальные
@@ -2457,9 +2473,40 @@ static bool is_hallucination(const std::string& text) {
 // --- 15.3. Учёт транскрипции ---
 // Просто счётчик для статистики. Не влияет на поток.
 static void note_transcription(const std::string& text) {
-    if (text.empty()) return;
-    (void)text;
-    g_transcription_count.fetch_add(1);
+if (text.empty()) return;
+(void)text;
+g_transcription_count.fetch_add(1);
+}
+
+// --- 15.4. Строгая дедупликация сегмента ---
+// Назначение: отсечь повторную транскрипцию ТОГО ЖЕ аудио, не трогая
+//   новые фразы, которые просто начинаются с похожего слова.
+// Инварианты:
+//   • Дубликат = новый сегмент ЦЕЛИКОМ является суффиксом хвоста
+//     накопленного. Префиксное совпадение ("Эмма" → "Эмма, погода?")
+//     дубликатом НЕ считается — это новая реплика, её терять нельзя.
+//   • Хвост — 50 байт, выровненные по границе UTF-8.
+// Используется: 20.10, 20.11.
+static bool is_duplicate_segment(const std::string& accumulated,
+                                 const std::string& seg) {
+    if (accumulated.empty() || seg.empty()) return false;
+    std::string tail = accumulated;
+    if (tail.length() > 50) {
+        size_t cut = tail.length() - 50;
+        // WHY: 50 байт могут разрезать UTF-8 символ — сдвигаем границу
+        // до ближайшего лид-байта, иначе сравнение даст ложный минус.
+        while (cut < tail.length() &&
+               (static_cast<unsigned char>(tail[cut]) & 0xC0) == 0x80) {
+            cut++;
+        }
+        tail = tail.substr(cut);
+    }
+    // WHY: старая проверка "seg начинается с tail" выбрасывала ЦЕЛИКОМ
+    // новую фразу, если она начиналась с хвостового слова ("да", "Эмма").
+    // После И6 (захват от speech_start_ms) перекрытия аудио больше нет,
+    // поэтому дубликат возможен только как полный повтор куска хвоста.
+    if (seg.length() > tail.length()) return false;
+    return tail.compare(tail.length() - seg.length(), seg.length(), seg) == 0;
 }
 
 
@@ -4167,6 +4214,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
         // с чистого листа.
         if (g_force_vad_reset.load()) {
             speech_active = false;
+            g_speech_active.store(false);
             speech_start_ms = 0.0;
             barge_in_start_ms = 0.0;
             last_speech_end_ms = get_current_time_ms();
@@ -4178,6 +4226,11 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                 std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
                 g_accumulated_text.clear();
             }
+            // WHY: единственная санкционированная точка стирания кольцевого
+            // буфера из аудио-потока: состояние речи только что сброшено
+            // (stop/reset/call/delete/regen), терять нечего. Эхо TTS и
+            // хвосты старой эпохи уходят вместе с буфером.
+            audio_ref.clear();
             g_force_vad_reset.store(false);
             continue;
         }
@@ -4257,6 +4310,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                     // Захватываем речь с момента barge-in. speech_active = true —
                     // следующий же тик продолжит накопление через 20.9–20.11.
                     speech_active = true;
+                    g_speech_active.store(true);
                     speech_start_ms = barge_speech_start;
                     last_speech_end_ms = current_time;
 
@@ -4278,25 +4332,14 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
         // --- 20.9. Начало речи ---
         if (vad_result == 1 && !speech_active) {
             speech_active = true;
+            g_speech_active.store(true);
             speech_start_ms = current_time;
-
             std::string dummy;
             allow_xtts_file(dummy, 0);
-
-            if (!pcmf32_cur.empty()) {
-                float warmup_prob = 0.0f;
-                float warmup_no_speech = 0.0f;
-                int64_t warmup_t_ms = 0;
-                std::string warmup_prompt;
-                {
-                    std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
-                    warmup_prompt = g_whisper_prompt;
-                }
-                (void)transcribe(ctx_wsp, params, pcmf32_cur,
-                                 warmup_prompt, warmup_prob, warmup_no_speech,
-                                 warmup_t_ms, params.translate);
-            }
-
+            // WHY: warmup-транскрипция отсюда УБРАНА. Она блокировала
+            // аудио-поток на 0.3–1 с при КАЖДОМ старте речи (слепота VAD)
+            // и отравляла контекст Whisper галлюцинациями тишины.
+            // Прогрев теперь однократный, при старте (22.7.1).
             if (g_verbose_mode.load()) {
                 fprintf(stderr, "[AudioInput] Начало речи (%.3f)\n", current_time);
             }
@@ -4337,25 +4380,9 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                         bool is_duplicate = false;
                         {
                             std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
-                            if (!g_accumulated_text.empty() && !seg_text.empty()) {
-                                std::string last_part = g_accumulated_text;
-                                if (last_part.length() > 50) {
-                                    // Хвост для сравнения: 50 байт могут
-                                    // разрезать UTF-8 символ — сдвигаем
-                                    // границу до ближайшего лид-байта.
-                                    size_t cut = last_part.length() - 50;
-                                    while (cut < last_part.length() &&
-                                           (static_cast<unsigned char>(
-                                                last_part[cut]) & 0xC0) == 0x80) {
-                                        cut++;
-                                    }
-                                    last_part = last_part.substr(cut);
-                                }
-                                if (seg_text.length() >= last_part.length() &&
-                                    seg_text.substr(0, last_part.length()) == last_part) {
-                                    is_duplicate = true;
-                                }
-                            }
+                            // WHY: строгая проверка (15.4) — дубликат только
+                            // при полном совпадении с хвостом, не по префиксу.
+                            is_duplicate = is_duplicate_segment(g_accumulated_text, seg_text);
                         }
                         if (!is_duplicate) {
                             std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
@@ -4376,6 +4403,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
         //     хвост [30с, ...], без дубликата.
         if (vad_result == 2 && speech_active) {
             speech_active = false;
+            g_speech_active.store(false);
             double speech_len = current_time - speech_start_ms;
             last_speech_end_ms = current_time;
 
@@ -4453,25 +4481,9 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                         bool is_duplicate = false;
                         {
                             std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
-                            if (!g_accumulated_text.empty() && !text.empty()) {
-                                std::string last_part = g_accumulated_text;
-                                if (last_part.length() > 50) {
-                                    // Хвост для сравнения: 50 байт могут
-                                    // разрезать UTF-8 символ — сдвигаем
-                                    // границу до ближайшего лид-байта.
-                                    size_t cut = last_part.length() - 50;
-                                    while (cut < last_part.length() &&
-                                           (static_cast<unsigned char>(
-                                                last_part[cut]) & 0xC0) == 0x80) {
-                                        cut++;
-                                    }
-                                    last_part = last_part.substr(cut);
-                                }
-                                if (text.length() >= last_part.length() &&
-                                    text.substr(0, last_part.length()) == last_part) {
-                                    is_duplicate = true;
-                                }
-                            }
+                            // WHY: строгая проверка (15.4) — дубликат только
+                            // при полном совпадении с хвостом, не по префиксу.
+                            is_duplicate = is_duplicate_segment(g_accumulated_text, text);
                         }
                         if (!is_duplicate) {
                             {
@@ -4594,6 +4606,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
     }
 
     g_audio_thread_running.store(false);
+    g_speech_active.store(false);
     if (g_verbose_mode.load()) {
         fprintf(stderr, "[AudioInput] Поток остановлен\n");
     }
@@ -4930,6 +4943,27 @@ int run(int argc, char** argv) {
         fprintf(stderr, "Failed to load whisper model: %s\n",
                 params.model_wsp.c_str());
         return 1;
+    }
+
+    // --- 22.7.1. Однократный прогрев Whisper ---
+    // WHY: первый whisper_full инициализирует CUDA-ядра и буферы (0.3–1 с).
+    // Раньше эта цена платилась при КАЖДОМ старте речи (warmup в 20.9),
+    // блокируя аудио-поток и записывая галлюцинации тишины в prompt_past.
+    // Теперь платим один раз при запуске: 1 с тишины, без prompt,
+    // результат игнорируется. При no_context = true (патч 2) контекст
+    // не отравляется даже теоретически.
+    {
+        printf("%s : прогрев Whisper (однократно)...\n", __func__);
+        std::vector<float> warmup_pcm(WHISPER_SAMPLE_RATE, 0.0f);
+        float warmup_prob = 0.0f;
+        float warmup_no_speech = 0.0f;
+        int64_t warmup_t_ms = 0;
+        (void)transcribe(ctx_wsp, params, warmup_pcm, "",
+                        warmup_prob, warmup_no_speech, warmup_t_ms, false);
+        if (params.verbose) {
+            fprintf(stderr, "[Whisper] Прогрев завершён за %lld мс\n",
+                    (long long)warmup_t_ms);
+        }
     }
 
     // --- 22.8. Инициализация LLaMA ---
@@ -7028,7 +7062,9 @@ int run(int argc, char** argv) {
 
         if (!force_speak) {
             if (text_heard.empty()) {
-                audio.clear();
+                // WHY: guarded clear — не срезаем начало фразы, которую
+                // пользователь уже начал говорить (см. 23.17).
+                if (!g_speech_active.load()) audio.clear();
                 { std::lock_guard<std::mutex> lock(g_hotkey_pressed_mutex); g_hotkey_pressed = ""; }
                 continue;
             }
@@ -8720,7 +8756,12 @@ int run(int argc, char** argv) {
                 allow_xtts_file(dummy2, 1);
             }
         }
-        if (!was_interrupted_final) audio.clear();
+        // WHY: audio.clear() стирает кольцевой буфер ЦЕЛИКОМ. Если
+        // пользователь уже начал следующую фразу (пока бот договаривал),
+        // без проверки мы срежем её начало — симптом "распознаёт со
+        // второго слова". Чистим только когда речи нет; при активной
+        // речи буфер не трогаем — захват идёт от speech_start_ms (И6).
+        if (!was_interrupted_final && !g_speech_active.load()) audio.clear();
 
         // --- 23.18. Сохранение сессии после хода ---
         if (!path_session.empty() && !was_interrupted_final) {
