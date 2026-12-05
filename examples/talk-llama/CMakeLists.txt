@@ -13,7 +13,7 @@ if (WHISPER_SDL2)
 
     # WHY: llama.cpp включает "llama-version.h" (генерируетс¤ из .in).
     #      Ѕез этого файла падают llama.cpp, llama-model.cpp, llama-context.cpp,
-    #      llama-vocab.cpp и ещЄ ~15 файлов.
+    #      llama-vocab.cpp и ещe ~15 файлов.
     configure_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/llama-version.h.in
         ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h
