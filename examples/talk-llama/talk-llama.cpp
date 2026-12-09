@@ -769,20 +769,27 @@ std::string normalize_json_key(const std::string& key) {
     return result;
 }
 
-std::string normalize_template_token(const std::string& s) {
+std::string normalize_template_token(const std::string & s) {
     if (s.empty()) return s;
     std::string result = s;
+    // WHY: обрезаем только пробелы/табы, но НЕ \n/\r — суффиксы пресетов
+    // несут структурные переводы строк ("...<|eot_id|>\n"); обычный trim()
+    // съедал бы их и ломал границы turn'ов.
     size_t start = result.find_first_not_of(" \t");
     size_t end = result.find_last_not_of(" \t");
     if (start == std::string::npos) return "";
     result = result.substr(start, end - start + 1);
     try {
-        static const std::regex token_space_before_close(R"(<\|([^|>]+)\| >)");
-        result = std::regex_replace(result, token_space_before_close, "<|$1|>");
-        static const std::regex token_space_after_open(R"(<\| ([^|>]+)\|>)");
-        result = std::regex_replace(result, token_space_after_open, "<|$1|>");
+        // WHY: один проход закрывает ОБЕ стороны сразу: "<| token |>",
+        // "<| token|>", "<|token| >". Два последовательных regex оставляли
+        // внутренний пробел у закрывающей черты ("<|token |>"), и
+        // parse_special не узнавал токен — bot_suffix декодировался как
+        // текст, И2 ломался молча на пресетах с двусторонними пробелами.
+        static const std::regex token_spaces(R"(<\|\s*([^|>]*?)\s*\|>)",
+                                             std::regex::ECMAScript);
+        result = std::regex_replace(result, token_spaces, "<|$1|>");
     }
-    catch (const std::regex_error&) {}
+    catch (const std::regex_error &) {}
     return result;
 }
 
@@ -1697,7 +1704,6 @@ bool whisper_params_parse(int argc, char** argv, whisper_params& params) {
 static bool is_stop_command(const std::string& text_lower) {
     if (text_lower.empty()) return false;
     if (text_lower.size() > STOP_COMMAND_MAX_CHARS) return false;
-
     std::string clean = text_lower;
     clean = string_replace_all(clean, ".", " ");
     clean = string_replace_all(clean, "!", " ");
@@ -1705,17 +1711,27 @@ static bool is_stop_command(const std::string& text_lower) {
     clean = string_replace_all(clean, ",", " ");
     trim(clean);
     if (clean.empty()) return false;
-
     int word_count = 1;
     for (size_t i = 1; i < clean.size(); ++i) {
         if (clean[i] == ' ' && clean[i - 1] != ' ') word_count++;
     }
     if (word_count > STOP_COMMAND_MAX_WORDS) return false;
-
     if (clean == "стоп" || clean == "stop" || clean == "хватит" ||
         clean == "тихо" || clean == "стой" || clean == "остановись" ||
         clean == "прекрати" || clean == "замолчи") return true;
-    if (clean.find("стоп") == 0 || clean.find("stop") == 0) return true;
+    // WHY: префикс команды обязан отделяться границей слова. Голый
+    // find(...) == 0 ловил "стопка книг" / "stopper" — обычная реплика
+    // пользователя глушила TTS, стирала эпоху хода и терялась как команда.
+    // После чистки пунктуации граница слова — это пробел/таб или конец.
+    auto prefix_with_boundary = [&](const std::string& w) -> bool {
+        if (clean.size() < w.size() || clean.compare(0, w.size(), w) != 0) {
+            return false;
+        }
+        if (clean.size() == w.size()) return true;
+        unsigned char next = static_cast<unsigned char>(clean[w.size()]);
+        return next == ' ' || next == '\t';
+    };
+    if (prefix_with_boundary("стоп") || prefix_with_boundary("stop")) return true;
     return false;
 }
 
@@ -3012,7 +3028,15 @@ static std::string clean_text_for_tts(const std::string& text) {
                     // Не нашли закрытия — оставляем символ как есть,
                     // чтобы не съесть остаток фразы целиком.
                     if (close != std::string::npos) {
-                        out += ' ';
+                        // WHY: вместо пробела — запятая-пауза. Скобка
+                        // ([пауза], [смех], таймкод) была интонационным
+                        // разрывом; пробел склеивал соседние мысли в
+                        // сплошной поток, а запятая восстанавливает паузу
+                        // и согласована с сервером, который круглые
+                        // скобки сам превращает в ", ". «Ты знаешь
+                        // [пауза] я…» → «Ты знаешь, я…». Артефакт
+                        // «слова ,» чистится regex'ом ниже (этот же try).
+                        out += " , ";
                         i = close + 1;
                         continue;
                     }
@@ -3072,7 +3096,10 @@ static std::string clean_text_for_tts(const std::string& text) {
         // удаление служебной метки не должно склеивать соседние слова.
         // Лишние пробелы схлопнутся ниже (re_spaces_tabs).
         static const std::regex re_curly(R"(\{[^{}]*\})", std::regex::ECMAScript);
-        result = std::regex_replace(result, re_curly, " ");
+        // WHY: запятая-пауза вместо пробела — по той же причине, что и
+        // для квадратных скобок: {...} — вырезанная служебная метка,
+        // на месте которой в речи был интонационный шов.
+        result = std::regex_replace(result, re_curly, " , ");
 
         // WHY: markdown-разметка. «**жирный**» → «жирный»,
         // «_курсив_» → «курсив», «*курсив*» → «курсив» (НЕ терять
@@ -3094,6 +3121,40 @@ static std::string clean_text_for_tts(const std::string& text) {
         static const std::regex re_md_noise(R"([#*~`>])", std::regex::ECMAScript);
         static const std::regex re_spaces_tabs(R"([ \t]+)", std::regex::ECMAScript);
 
+        // WHY: пауза после ЦЕЛОГО схлопнутого блока. Когда модель
+        // выделяла законченную мысль («**Стоп.** Теперь слушай»),
+        // снятие разметки склеивало предложения без интонационного шва.
+        // Правило: вставляем запятую ТОЛЬКО если сразу после блока
+        // (через пробелы) начинается новая мысль — заглавная кириллица/
+        // латиница, цифра, открывающая скобка или «. Если дальше
+        // строчная («это *очень* важно») — это продолжение той же
+        // мысли, пауза вредна, работаем по-старому. Кириллица в
+        // lookahead проверяется байтами (std::regex ходит по char):
+        // заглавные А-Я = \xD0[\x90-\xAF], Ё = \xD0\x81, « = \xC2\xAB.
+        static const std::string md_pause_look =
+            R"((?=\s*(?:\xD0[\x81\x90-\xAF]|[A-Z0-9(]|\xC2\xAB)))";
+        static const std::regex re_bold_double_pause(
+            std::string(R"(\*\*([^*]+)\*\*)") + md_pause_look,
+            std::regex::ECMAScript);
+        static const std::regex re_bold_under_pause(
+            std::string(R"(__([^_]+)__)" ) + md_pause_look,
+            std::regex::ECMAScript);
+        static const std::regex re_italic_star_pause(
+            std::string(R"(\*([^*]+)\*)" ) + md_pause_look,
+            std::regex::ECMAScript);
+        static const std::regex re_italic_under_pause(
+            std::string(R"(_([^_]+)_)" ) + md_pause_look,
+            std::regex::ECMAScript);
+        static const std::regex re_strike_pause(
+            std::string(R"(~~([^~]+)~~)") + md_pause_look,
+            std::regex::ECMAScript);
+
+        result = std::regex_replace(result, re_bold_double_pause, "$1, ");
+        result = std::regex_replace(result, re_bold_under_pause, "$1, ");
+        result = std::regex_replace(result, re_italic_star_pause, "$1, ");
+        result = std::regex_replace(result, re_italic_under_pause, "$1, ");
+        result = std::regex_replace(result, re_strike_pause, "$1, ");
+
         result = std::regex_replace(result, re_bold_double, "$1 ");
         result = std::regex_replace(result, re_bold_under, "$1 ");
         result = std::regex_replace(result, re_italic_star, "$1 ");
@@ -3102,6 +3163,23 @@ static std::string clean_text_for_tts(const std::string& text) {
         result = std::regex_replace(result, re_multidot4, "...");
         result = std::regex_replace(result, re_md_noise, " ");
         result = std::regex_replace(result, re_spaces_tabs, " ");
+
+        // WHY: вставки «, » и снятие разметки порождают «слово ,»
+        // («**Важно**, что» → «Важно , что»). Чиним СРАЗУ здесь, а не
+        // только в 17.3: ниже по 16.6 идут проверки P.S. и зачистка
+        // ведущей пунктуации, которым нужен уже нормализованный текст.
+        try {
+            static const std::regex re_fix_space_before_punct(
+                R"([ \t]+([,\.!\?;:]))", std::regex::ECMAScript);
+            result = std::regex_replace(result, re_fix_space_before_punct, "$1");
+        } catch (const std::regex_error&) {
+            result = string_replace_all(result, " ,", ",");
+            result = string_replace_all(result, " .", ".");
+            result = string_replace_all(result, " !", "!");
+            result = string_replace_all(result, " ?", "?");
+            result = string_replace_all(result, " ;", ";");
+            result = string_replace_all(result, " :", ":");
+        }
 
         static const std::regex re_pps(R"(\bP\.P\.S\.?)", std::regex::ECMAScript | std::regex::icase);
         static const std::regex re_ps (R"(\bP\.S\.?)",    std::regex::ECMAScript | std::regex::icase);
@@ -3641,10 +3719,12 @@ static void send_tts_single_chunk(
             if (!is_emoji) {
                 clean.append(text, i, step);
             } else {
-                // WHY: эмодзи — это токен-разделитель в живой речи.
-                // "Привет🙂мир" без пробела даст "Приветмир".
-                // Ставим пробел; двойные схлопнутся ниже.
-                clean += ' ';
+                // WHY: эмодзи — это токен-разделитель в живой речи и
+                // почти всегда конец микро-мысли ("Отлично! 😊").
+                // Запятая-пауза вместо пробела: «Привет🙂мир» →
+                // «Привет, мир». Хвостовые артефакты («! ,») схлопнут
+                // правила ниже (17.3: ",." / ",!" / "! ,").
+                clean += " , ";
             }
             i += step;
         }
@@ -3691,6 +3771,53 @@ static void send_tts_single_chunk(
         text = std::regex_replace(text, re_quotes_single, " $1 ");
         for (const auto& p : saved_contractions) {
             text = string_replace_all(text, p.first, p.second);
+        }
+        // WHY: safety-зачистка «висячих» кавычек. Пары сняты выше, но
+        // ОДИНОЧКА без пары (оборванный чанк, «Он сказал "привет»)
+        // уходила в XTTS как есть — модель читала «кавычка» или ломала
+        // интонацию. Правила:
+        //   • ASCII " удаляется ВСЕГДА — после снятия пар легитимных
+        //     случаев не осталось (дюймы/часы в речи не произносятся);
+        //   • ' удаляется ТОЛЬКО если он НЕ внутри слова: апостроф
+        //     английских контракций (don't) восстановлен строкой выше
+        //     и окружён буквами с обеих сторон — сохраняем; пары
+        //     'цитата' уже сняты; одиночные — убираем.
+        {
+            std::string clean_q;
+            clean_q.reserve(text.size());
+            bool prev_word = false;
+            size_t qi = 0;
+            while (qi < text.size()) {
+                unsigned char qc = static_cast<unsigned char>(text[qi]);
+                if (qc == '"') {
+                    ++qi;
+                    continue;
+                }
+                if (qc == '\'') {
+                    bool next_word = (qi + 1 < text.size());
+                    if (next_word) {
+                        unsigned char ncq =
+                            static_cast<unsigned char>(text[qi + 1]);
+                        next_word = (std::isalnum(ncq) != 0) || ncq >= 0x80;
+                    }
+                    if (prev_word && next_word) {
+                        clean_q += '\'';
+                    }
+                    ++qi;
+                    continue;
+                }
+                size_t step_q = 1;
+                if ((qc & 0xE0) == 0xC0) step_q = 2;
+                else if ((qc & 0xF0) == 0xE0) step_q = 3;
+                else if ((qc & 0xF8) == 0xF0) step_q = 4;
+                if (qi + step_q > text.size()) step_q = 1;
+                clean_q.append(text, qi, step_q);
+                // «Словесность»: латиница/цифра или любой многобайтный
+                // лид-байт (кириллица) — слово; пробел/пунктуация — нет.
+                prev_word = (std::isalnum(qc) != 0) || qc >= 0x80;
+                qi += step_q;
+            }
+            text = std::move(clean_q);
         }
     } catch (const std::regex_error&) {
         text = string_replace_all(text, "\"", "");
@@ -3763,16 +3890,20 @@ static void send_tts_single_chunk(
     text = string_replace_all(text, "\\", " ");
 
     try {
-        thread_local const std::regex re_space_before_excl(R"([ \t]+(!))", std::regex::ECMAScript);
-        thread_local const std::regex re_space_before_ques(R"([ \t]+(\?))", std::regex::ECMAScript);
-        thread_local const std::regex re_space_before_dot(R"([ \t]+(\.))", std::regex::ECMAScript);
-        text = std::regex_replace(text, re_space_before_excl, "$1");
-        text = std::regex_replace(text, re_space_before_ques, "$1");
-        text = std::regex_replace(text, re_space_before_dot, "$1");
+        // WHY: полный набор пунктуации. Раньше запятая/;/: отсутствовали,
+        // а артефакт «мир ,» активно порождался выше: снятие кавычек
+        // («мир», → " мир ,"), замена эмодзи на пробел, склейка чанков.
+        // XTTS на «мир ,» делал паузу ДО запятой с broken-интонацией.
+        thread_local const std::regex re_space_before_punct_full(
+            R"([ \t]+([,\.!\?;:]))", std::regex::ECMAScript);
+        text = std::regex_replace(text, re_space_before_punct_full, "$1");
     } catch (const std::regex_error&) {
         text = string_replace_all(text, " !", "!");
         text = string_replace_all(text, " ?", "?");
         text = string_replace_all(text, " .", ".");
+        text = string_replace_all(text, " ,", ",");
+        text = string_replace_all(text, " ;", ";");
+        text = string_replace_all(text, " :", ":");
     }
 
     text = collapse_punctuation_marks(text);
@@ -5380,8 +5511,43 @@ int run(int argc, char** argv) {
                 session_tokens.clear();
             } else {
                 session_tokens.resize(n_token_count_out);
-                embd_inp.assign(session_tokens.begin(), session_tokens.end());
-                session_loaded_ok = true;   // сессия загружена вместе с KV
+                // WHY: сессия — это KV + токены ПРЕЖНЕГО диалога, включая
+                // прежний системный промпт (персона, пол, --gender-hint,
+                // пресет). Слепая загрузка оставляла в KV СТАРУЮ персону:
+                // свежий промпт не декодировался (22.25 пропускает decode),
+                // и бот «забывал», кто он. Хуже: n_keep пересчитан по
+                // НОВОМУ промпту (22.22.1), а фактический системный блок в
+                // KV — СТАРЫЙ, и при K-shift граница n_keep резала хвост
+                // старого системного блока посреди диалога — род и
+                // личность терялись динамически.
+                // ФИЗИЧЕСКИЙ смысл: продолжать KV можно только если его
+                // начало (системный блок) ПОТОКЕННО совпадает с тем, что
+                // мы собираемся защищать n_keep'ом. Иначе сессию выбрасываем:
+                // 22.25 честно декодирует свежий промпт — И1/И2 не страдают,
+                // а 22.26 пересохранит файл сессии заново.
+                bool session_prefix_ok =
+                    (session_tokens.size() >= embd_inp.size());
+                if (session_prefix_ok) {
+                    for (size_t st_i = 0; st_i < embd_inp.size(); ++st_i) {
+                        if (session_tokens[st_i] != embd_inp[st_i]) {
+                            session_prefix_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (session_prefix_ok) {
+                    embd_inp.assign(session_tokens.begin(), session_tokens.end());
+                    session_loaded_ok = true;   // сессия загружена вместе с KV
+                } else {
+                    fprintf(stderr,
+                        "%s: session prompt mismatch — discarding session, "
+                        "rebuilding context from current prompt\n",
+                        __func__);
+                    // embd_inp НЕ трогаем: в нём лежит свежий системный
+                    // промпт (22.22). Пустой session_tokens заставит
+                    // 22.26 выставить need_to_save_session = true.
+                    session_tokens.clear();
+                }
             }
         }
     }
@@ -5548,8 +5714,32 @@ int run(int argc, char** argv) {
     antiprompts.push_back(params.person + chat_symb);
     // WHY: имя бота тоже должно быть антипромптом. Без этого модель
     // генерирует "Эмма: " в начале ответа, и оно печатается поверх
-    // уже выведенного цветного префикса (симптом "Эмма: Эмма: ...") и его надо фиксить.
+    // уже выведенного цветного префикса (симптом "Эмма: Эмма: ...").
     antiprompts.push_back(current_bot_name + chat_symb);
+    // WHY: «голые» имена с двоеточием БЕЗ пробела. Вариант "Имя: "
+    // не ловил "Адам:\n(текст)" — при разрешённом --allow-newline
+    // модель дописывала реплику ЗА пользователя (подмена ролей).
+    // Голый вариант срабатывает на токен раньше и закрывает ветку
+    // с переводом строки. Риск ложного срабатывания («Его звали
+    // Адам:») сознательно принят: в голосовом диалоге имя пользователя
+    // с двоеточием в ответе бота — почти всегда ролевой сбой, и
+    // ранняя остановка дешевле, чем уехавшая роль.
+    antiprompts.push_back(params.person + ":");
+    antiprompts.push_back(current_bot_name + ":");
+    // WHY: ChatML-заголовки как ЛИТЕРАЛЬНЫЙ текст. Если модель
+    // воспроизводит разметку обучения байтами (не спецтокенами),
+    // is_control (23.16.8.3) не срабатывает, а полный user_prefix
+    // из пресета требует дословного "\n\n" в хвосте. Заголовок
+    // "user"/"assistant"/"system" в середине ответа — это попытка
+    // открыть чужой ход: останавливаем немедленно.
+    for (const char * rp : {"<|start_header_id|>user",
+                            "<|start_header_id|>assistant",
+                            "<|start_header_id|>system"}) {
+        if (std::find(antiprompts.begin(), antiprompts.end(), rp)
+            == antiprompts.end()) {
+            antiprompts.push_back(rp);
+        }
+    }
     if (!params.stop_words.empty()) {
         size_t start = 0, end = params.stop_words.find(';');
         auto add_word = [&](std::string w) {
@@ -5848,11 +6038,13 @@ int run(int argc, char** argv) {
             if (active) close_assistant_turn(active);
         }
         g_pending_continue_request.store(false);
-        {
-            std::lock_guard<std::mutex> lock(g_pending_llm_mutex);
-            g_pending_llm_request.store(false);
-            g_pending_llm_text.clear();
-        }
+        // WHY: g_pending_llm_request/g_pending_llm_text здесь БОЛЬШЕ
+        // не стираются. Единственный прямой вызов clear_snapshot_only —
+        // google (D1: «не менять диалог» относится и к речи). Речь,
+        // успевшая уйти в pending по soft-limit (20.13) во время
+        // google-HTTP, теперь доедет до 23.2 следующей итерации и будет
+        // обработана как обычная реплика. Полная очистка pending живёт
+        // в clear_pending_and_snapshot — там, где реально меняется эпоха.
     };
 
     // clear_pending_and_snapshot — единая точка сброса «эпохи хода» (И4).
@@ -5869,8 +6061,43 @@ int run(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(g_display_mutex);
             g_display_text.clear();
         }
+        {
+            // Перенесено из clear_snapshot_only: полная очистка pending
+            // нужна только при смене эпохи хода (stop/reset/call/delete).
+            std::lock_guard<std::mutex> lock(g_pending_llm_mutex);
+            g_pending_llm_request.store(false);
+            g_pending_llm_text.clear();
+        }
+        // WHY: regen-флаг сбрасывается вместе с эпохой. Если regen-ход
+        // был прерван «стопом» ДО первого токена, флаг оставался true,
+        // и ПЕРВЫЙ токен следующего, постороннего вопроса
+        // сэмплировался из smpl_regen (temp+0.5) — случайная
+        // «странность» первого слова без видимой причины.
+        // Для самого regen это безопасно: он ставит флаг ПОСЛЕ вызова
+        // clear_pending_and_snapshot (23.13), перед провалом в 23.14.
+        g_regen_pending.store(false);
         g_force_vad_reset.store(true);
     };
+
+    // --- 22.35.1. Закрытие «висящего» assistant turn после загрузки сессии ---
+    // WHY: need_to_save_session встаёт в true посреди хода (K-shift/iSWA,
+    //   23.16.5), и 23.16.8.1 сохраняет файл сессии с ОТКРЫТЫМ assistant turn
+    //   (без <|eot_id|>). Если приложение завершится до конца хода (23.18 при
+    //   was_interrupted_final не сохраняет), следующий старт восстановит KV
+    //   с незакрытым ходом: первая реплика пользователя ляжет сразу после
+    //   обрывка ответа — И2 нарушена, модель достроит чужую мысль.
+    // Физический смысл: сессия валидна, только когда KV заканчивается
+    //   закрытым turn'ом. Реальные точки сохранения дают ровно два вида
+    //   хвоста: закрытый system block (стартовое сохранение) и закрытый ход
+    //   (23.18) — close_assistant_turn на них no-op (идемпотентность по
+    //   хвосту, decode не вызывается); и открытый ход (сохранение после
+    //   K-shift) — bot_suffix декодируется на n_past, И1/И2 восстанавливаются
+    //   ДО первого user turn. Потоки llama не трогают, shared_lock достаточен.
+    if (session_loaded_ok) {
+        std::shared_lock<std::shared_mutex> rlock(g_llama_rw_mutex);
+        llama_context* active = g_ctx_llama_atomic.load();
+        if (active) close_assistant_turn(active);
+    }
 
      // ========================================================================
     // 23. ОСНОВНОЙ ЦИКЛ ОБРАБОТКИ ВВОДА И КОМАНД
@@ -5968,7 +6195,14 @@ int run(int argc, char** argv) {
         // Если пользователь ввёл с клавиатуры — отменяем pending_llm_request,
         // чтобы не смешивать голос и текст.
         bool user_input_from_keyboard = false;
-        {
+        // WHY: guard !force_speak. При auto-continue (23.1 восстановил
+        // снимок прерванного хода) новой реплики от пользователя НЕТ.
+        // Без guard'а input_queue потреблялся бы в user_typed (23.5
+        // переливает его в text_heard и обнуляет), а 23.14 при
+        // force_speak == true реплику не добавляет — строка ТИХО
+        // ТЕРЯЛАСЬ. Оставляем ввод в очереди: он будет обработан
+        // следующей итерацией, после завершения продолженного хода.
+        if (!force_speak) {
             std::lock_guard<std::mutex> lock(input_mutex);
             if (!input_queue.empty()) {
                 std::string buffer;
@@ -6503,7 +6737,14 @@ int run(int argc, char** argv) {
             new_command_allowed = 0;
             last_command_time = std::chrono::steady_clock::now();
             clear_snapshot_only();
-            audio.clear();
+            // WHY: guarded clear — та же защита, что в 23.14/23.17.
+            // Если пользователь уже заговорил поверх google-HTTP,
+            // слепой audio.clear() стирал начало фразы из кольцевого
+            // буфера — Whisper распознавал «со второго слова».
+            // Речь, накопленная ДО HTTP, сидит в g_accumulated_text
+            // (D1) и не страдает; активную не трогаем — VAD сам
+            // сегментирует её в 20.11 и положит в аккумулятор.
+            if (!g_speech_active.load()) audio.clear();
             g_bot_state.store(BotState::IDLE);
             g_interrupt_reason.store(InterruptReason::NONE);
             g_interrupt_processed.store(false);
@@ -6527,12 +6768,25 @@ int run(int argc, char** argv) {
             current_voice = LEO_VOICE;
             current_prompt = alt_prompt;
             g_sanitize_bot = LEO_NAME;
-            // Обновляем антипромпт имени бота: удаляем старое, добавляем новое.
+            // Обновляем антипромпты имени бота: удаляем старое в ОБОИХ
+            // вариантах (": " и голое ":"), добавляем новое в обоих.
+            // WHY: симметрия с 22.30 (проверка взаимосвязей). Если
+            // оставить старый голый вариант, после «верни Эмму» в
+            // векторе остался бы мёртвый "Лео:", а голое "Эмма:"
+            // после переключений дублировалось бы.
             antiprompts.erase(
                 std::remove(antiprompts.begin(), antiprompts.end(),
                             prev_bot_name + chat_symb),
                 antiprompts.end());
+            antiprompts.erase(
+                std::remove(antiprompts.begin(), antiprompts.end(),
+                            prev_bot_name + ":"),
+                antiprompts.end());
             antiprompts.push_back(current_bot_name + chat_symb);
+            if (std::find(antiprompts.begin(), antiprompts.end(),
+                          current_bot_name + ":") == antiprompts.end()) {
+                antiprompts.push_back(current_bot_name + ":");
+            }
             {
                 std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
 
@@ -6597,12 +6851,25 @@ int run(int argc, char** argv) {
             current_voice = default_voice;
             current_prompt = default_prompt;
             g_sanitize_bot = default_bot_name;
-            // Обновляем антипромпт имени бота: удаляем старое, добавляем новое.
+            // Обновляем антипромпты имени бота: удаляем старое в ОБОИХ
+            // вариантах (": " и голое ":"), добавляем новое в обоих.
+            // WHY: симметрия с call_leo и 22.30. Без удаления голого варианта
+            // после цепочки call_leo -> call_default в векторе оставался
+            // мёртвый "Лео:" (ложная остановка ответа Эммы), а голое "Эмма:"
+            // отсутствовало — вариант ролевого сбоя "Эмма:\n" не ловился рано.
             antiprompts.erase(
                 std::remove(antiprompts.begin(), antiprompts.end(),
                             prev_bot_name + chat_symb),
                 antiprompts.end());
+            antiprompts.erase(
+                std::remove(antiprompts.begin(), antiprompts.end(),
+                            prev_bot_name + ":"),
+                antiprompts.end());
             antiprompts.push_back(current_bot_name + chat_symb);
+            if (std::find(antiprompts.begin(), antiprompts.end(),
+                        current_bot_name + ":") == antiprompts.end()) {
+                antiprompts.push_back(current_bot_name + ":");
+            }
             {
                 std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
 
@@ -7042,6 +7309,17 @@ int run(int argc, char** argv) {
         // содержит незакрытый assistant turn. Закрываем перед новым
         // user turn. Snapshot очищается, чтобы не «протёк» в следующую эпоху.
         if (!force_speak) {
+            // WHY: новый user turn отменяет «горячий первый токен» regen.
+            // Флаг мог остаться true, если прошлый regen-ход был прерван
+            // до первого токена (barge-in с рассинхронизированным
+            // snapshot, где close не потребовался). Без сброса следующий
+            // вопрос начинался бы с temp+0.5. Порядок безопасен: сам
+            // regen ставит флаг РАНЬШЕ этого места (23.13) и проваливается
+            // сюда с user_command == "regenerate" — его семантику не
+            // трогаем; auto-continue проходит мимо (force_speak == true).
+            if (user_command != "regenerate") {
+                g_regen_pending.store(false);
+            }
             bool need_close = false;
             {
                 std::lock_guard<std::mutex> lock(g_saved_generation_mutex);
@@ -7122,7 +7400,13 @@ int run(int argc, char** argv) {
                         "time", "date", "today", "now", "clock"
                     };
                     for (const auto& t : time_triggers) {
-                        if (th.find(t) != std::string::npos) {
+                        // WHY: подстрочный find ловил "час" внутри "сейчас"/"часть"
+                        // и "день" внутри "деньги". Справка вставлялась в каждый
+                        // второй user turn, копилась в KV, и модель начинала
+                        // воспроизводить дату как повторяющийся паттерн.
+                        // contains_word (23.12) проверяет границы слова с учётом
+                        // UTF-8: кириллица считается словесным символом.
+                        if (contains_word(th, t)) {
                             user_asks_time = true;
                             break;
                         }
@@ -8138,9 +8422,16 @@ int run(int argc, char** argv) {
                             // Именные антипромпты режем сразу, без
                             // min_tokens-эскалации: эскалация на начале
                             // реплики обычно выдаёт ещё один дубль имени.
+                            // WHY: голые имена ("Адам:") тоже именные
+                            // антипромпты — режем сразу, без
+                            // min_tokens-эскалации, иначе 8 токенов
+                            // (--min-tokens 8) модель успевала
+                            // дописать за пользователя.
                             bool is_name_antiprompt =
                                 (antiprompt_matched == params.person + chat_symb) ||
-                                (antiprompt_matched == current_bot_name + chat_symb);
+                                (antiprompt_matched == params.person + ":") ||
+                                (antiprompt_matched == current_bot_name + chat_symb) ||
+                                (antiprompt_matched == current_bot_name + ":");
                             if (params.min_tokens > 0 &&
                                 tokens_in_reply < params.min_tokens &&
                                 !is_name_antiprompt) {
