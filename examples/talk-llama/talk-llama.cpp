@@ -769,28 +769,88 @@ std::string normalize_json_key(const std::string& key) {
     return result;
 }
 
-std::string normalize_template_token(const std::string & s) {
-    if (s.empty()) return s;
-    std::string result = s;
-    // WHY: обрезаем только пробелы/табы, но НЕ \n/\r — суффиксы пресетов
-    // несут структурные переводы строк ("...<|eot_id|>\n"); обычный trim()
-    // съедал бы их и ломал границы turn'ов.
-    size_t start = result.find_first_not_of(" \t");
-    size_t end = result.find_last_not_of(" \t");
-    if (start == std::string::npos) return "";
-    result = result.substr(start, end - start + 1);
-    try {
-        // WHY: один проход закрывает ОБЕ стороны сразу: "<| token |>",
-        // "<| token|>", "<|token| >". Два последовательных regex оставляли
-        // внутренний пробел у закрывающей черты ("<|token |>"), и
-        // parse_special не узнавал токен — bot_suffix декодировался как
-        // текст, И2 ломался молча на пресетах с двусторонними пробелами.
-        static const std::regex token_spaces(R"(<\|\s*([^|>]*?)\s*\|>)",
-                                             std::regex::ECMAScript);
-        result = std::regex_replace(result, token_spaces, "<|$1|>");
+std::string normalize_template_token(const std::string& s) {
+if (s.empty()) return s;
+std::string result = s;
+// WHY: обрезаем только пробелы/табы, но НЕ \n/\r — суффиксы пресетов
+// несут структурные переводы строк ("<|eot_id|>\n"); обычный trim()
+// съедал бы их и ломал границы turn'ов.
+size_t start = result.find_first_not_of(" \t");
+if (start == std::string::npos) return "";
+size_t end = result.find_last_not_of(" \t");
+result = result.substr(start, end - start + 1);
+// WHY: regex убран. Класс ([^|>]?) матчИТ максимум ОДИН символ между
+// чертами, поэтому "<|start_header_id| >" (YandexSaigaChatML.json) не
+// нормализовался вовсе, а немой catch скрывал ошибку. Токен не
+// распознавался parse_special и уходил в модель текстом.
+// Сканер идемпотентен: чистый пресет проходит байт-в-байт, поэтому
+// Llama-3 / ChatML / Gemma / Mistral не затрагиваются.
+std::string out;
+out.reserve(result.size());
+bool seen_pipe_tag = false;      // уже встречался тег вида <|...|>
+bool newline_since_tag = false;  // после тега был структурный \n
+size_t i = 0;
+const size_t n = result.size();
+while (i < n) {
+    unsigned char c = static_cast<unsigned char>(result[i]);
+    // --- Серия пробелов/табов ---
+    if (c == ' ' || c == '\t') {
+        size_t j = i;
+        while (j < n && (result[j] == ' ' || result[j] == '\t')) ++j;
+        // WHY: в Saiga-пресете между ролью и следующим заголовком
+        // стоит пробел ("...>system <|end_header_id|>"). Внутри
+        // header-конструкции это артефакт форматирования: модель
+        // обучалась на непрерывной последовательности заголовков.
+        // Гасим пробелы ТОЛЬКО перед следующим <| и только пока не
+        // было перевода строки — иначе structural \n суффиксов цел.
+        if (seen_pipe_tag && !newline_since_tag &&
+            j + 1 < n && result[j] == '<' && result[j + 1] == '|') {
+            i = j;
+            continue;
+        }
+        out.append(result, i, j - i);
+        i = j;
+        continue;
     }
-    catch (const std::regex_error &) {}
-    return result;
+    // --- Структурный перевод строки: сохраняем как есть ---
+    if (c == '\n' || c == '\r') {
+        newline_since_tag = true;
+        out += result[i];
+        ++i;
+        continue;
+    }
+    // --- Кандидат в тег: ищем '>' в окне 64 байта без \n ---
+    if (c == '<') {
+        size_t close = std::string::npos;
+        bool has_pipe = false;
+        for (size_t k = i + 1; k < n && (k - i) <= 64; ++k) {
+            if (result[k] == '\n' || result[k] == '\r') break;
+            if (result[k] == '|') has_pipe = true;
+            if (result[k] == '>') { close = k; break; }
+        }
+        // WHY: нормализуем ТОЛЬКО pipe-теги (<|...|>). Gemma
+        // (<start_of_turn>), Mistral ([INST]) и HTML не трогаем —
+        // у них пробелы внутри могут быть значимыми.
+        if (close != std::string::npos && has_pipe) {
+            out += '<';
+            for (size_t k = i + 1; k < close; ++k) {
+                // Имя спецтокена не содержит пробелов: любой пробел
+                // внутри — артефакт, из-за которого токен не находится
+                // в словаре и И2 ломается молча.
+                if (result[k] == ' ' || result[k] == '\t') continue;
+                out += result[k];
+            }
+            out += '>';
+            seen_pipe_tag = true;
+            newline_since_tag = false;
+            i = close + 1;
+            continue;
+        }
+    }
+    out += result[i];
+    ++i;
+}
+return result = std::move(out);
 }
 
 
@@ -2952,6 +3012,71 @@ static std::string ensure_space_after_closing_bracket(const std::string& text) {
     return result;
 }
 
+// --- 16.5.2. Нормализация пробелов вокруг пунктуации (без std::regex) ---
+// Назначение: заменить четыре regex-правила из 16.6 однопроходным сканером.
+// WHY: парсер <regex> в MSVC бросает error_paren на классе [\(\[] —
+//   экранированная '[' внутри класса ломает подсчёт скобок группы.
+//   Так как static const std::regex при исключении в конструкторе НЕ
+//   считается инициализированным, попытка повторяется при КАЖДОМ вызове
+//   clean_text_for_tts: в логе это непрерывный поток "fallback (spaces)",
+//   а сама нормализация не выполнялась никогда.
+// Правила (полный эквивалент удалённых regex):
+//   «Привет  мир»  → «Привет мир»
+//   «Привет , мир» → «Привет, мир»
+//   «( Привет)»    → «(Привет)»
+//   «Привет )»     → «Привет)»
+// Инварианты: многобайтные символы копируются ЦЕЛИКОМ по лид-байту;
+//   NBSP (C2 A0) пробелом не считается (его нормализует 17.3);
+//   переводы строк не трогаем — они несут структуру реплики.
+// Используется: 16.6 (clean_text_for_tts).
+static std::string normalize_spaces_around_punct(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        // --- Серия пробелов/табов ---
+        if (c == ' ' || c == '\t') {
+            size_t j = i;
+            while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
+            // Хвостовые пробелы отбрасываем: разделителя после них нет,
+            // trim_spaces_only всё равно срежет их ниже по 16.6.
+            if (j >= n) { i = j; continue; }
+            const unsigned char next = static_cast<unsigned char>(text[j]);
+            // WHY: перед знаком препинания пауза не нужна — XTTS считает
+            // интонационный шов по самому знаку, а пробел перед ним даёт
+            // рваную просодию («мир ,» звучит как «мир… запятая»).
+            const bool next_is_punct =
+                (next == ',' || next == '.' || next == '!' ||
+                 next == '?' || next == ';' || next == ':');
+            const bool next_is_close =
+                (next == ')' || next == ']' || next == '}');
+            if (next_is_punct || next_is_close) { i = j; continue; }
+            // Обычная серия между словами → ровно один пробел.
+            out += ' ';
+            i = j;
+            continue;
+        }
+        // --- Открывающая скобка: съедаем пробелы сразу после неё ---
+        if (c == '(' || c == '[') {
+            out += static_cast<char>(c);
+            ++i;
+            while (i < n && (text[i] == ' ' || text[i] == '\t')) ++i;
+            continue;
+        }
+        // --- Обычный символ: копируем целиком по длине UTF-8 ---
+        size_t step = 1;
+        if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        // Clamp: битый хвост в конце строки не должен выйти за границу.
+        if (i + step > n) step = n - i;
+        out.append(text, i, step);
+        i += step;
+    }
+    return out;
+}
 // --- 16.6. Базовая очистка ---
 // Вызывается ТОЛЬКО из send_tts_async.
 static std::string clean_text_for_tts(const std::string& text) {
@@ -3051,43 +3176,15 @@ static std::string clean_text_for_tts(const std::string& text) {
         //   «Привет  мир»       → «Привет мир»
         //   «Привет , мир»      → «Привет, мир»
         //   «( Привет)»         → «(Привет)»
-        try {
-            static const std::regex re_spaces_after_square(R"([ \t]{2,})", std::regex::ECMAScript);
-            result = std::regex_replace(result, re_spaces_after_square, " ");
-
-            static const std::regex re_space_before_punct(R"([ \t]+([,\.!\?;:]))", std::regex::ECMAScript);
-            result = std::regex_replace(result, re_space_before_punct, "$1");
-
-            static const std::regex re_space_after_open(R"(([\(\[])[ \t]+)", std::regex::ECMAScript);
-            result = std::regex_replace(result, re_space_after_open, "$1");
-
-            static const std::regex re_space_before_close(R"([ \t]+([\)\]}])", std::regex::ECMAScript);
-            result = std::regex_replace(result, re_space_before_close, "$1");
-        } catch (const std::regex_error& e) {
-            // WHY: раньше этот catch был немым — срабатывание fallback
-            // не было видно в логе, и порча текста выглядела как
-            // "сервер получил не то". Логируем причину.
-            if (g_verbose_mode.load()) {
-                fprintf(stderr,
-                    "[clean_text_for_tts] fallback (spaces): %s\n", e.what());
-            }
-            while (result.find("  ") != std::string::npos) {
-                result = string_replace_all(result, "  ", " ");
-            }
-            result = string_replace_all(result, " ,", ",");
-            result = string_replace_all(result, " .", ".");
-            result = string_replace_all(result, " !", "!");
-            result = string_replace_all(result, " ?", "?");
-            result = string_replace_all(result, " ;", ";");
-            result = string_replace_all(result, " :", ":");
-            result = string_replace_all(result, "( ", "(");
-            // WHY: ") " -> ")" УДАЛЕНО. Это склеивало "(Смеётся) Ну"
-            // в "(Смеётся)Ну" — ровно тот дефект, который виден в логе
-            // XTTS. Пробел ПОСЛЕ закрывающей скобки — значимый
-            // разделитель слов, его нельзя трогать. Нормализацию
-            // пробела после ')' делает ensure_space_after_closing_bracket.
-        }
-
+        //   «Привет )»          → «Привет)»
+        // WHY: std::regex отсюда убран полностью (16.5.2). MSVC бросал
+        // error_paren на классе [\(\[] при КАЖДОМ вызове, статик не
+        // инициализировался, и нормализация молча подменялась fallback'ом.
+        // Сканер детерминирован, не бросает исключений и не требует
+        // деградированной ветки — сообщение "fallback (spaces)" больше
+        // не появится по построению. Пробел ПОСЛЕ ')' не трогаем:
+        // его ставит ensure_space_after_closing_bracket.
+        result = normalize_spaces_around_punct(result);
         trim_spaces_only(result);
 
         // WHY: фигурные скобки удаляются полностью — '{...}' обычно
@@ -5421,6 +5518,14 @@ int run(int argc, char** argv) {
     }
     else {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+        // WHY: smpl_high_temp обязан быть НЕПУСТОЙ цепочкой. Эскалация
+        // (23.16.8.7 / 23.16.8.9 / 23.16.8.10) ставит temp_next != temp,
+        // и 23.16.8.2 сэмплирует из smpl_high_temp. Пустая цепочка не
+        // выбирает токен (selected остаётся -1) → assert в
+        // llama_sampler_sample. При --temp 0 это падало на первом же
+        // антипромпте или повторе. В greedy температура не имеет смысла,
+        // поэтому дублируем greedy: эскалация становится безопасным no-op.
+        llama_sampler_chain_add(smpl_high_temp, llama_sampler_init_greedy());
         // smpl_regen не инициализирован — при greedy regen бессмысленен.
         llama_sampler_free(smpl_regen);
         smpl_regen = nullptr;
@@ -7535,7 +7640,29 @@ int run(int argc, char** argv) {
         // второй половины. И между ходами не остаётся остатков.
         bool in_think_block = false;
         std::string think_tag_buffer;
-
+        // WHY: маркер приходит по кускам ("<|eot" + "_id|>"), а проверка
+        // stop_strings (23.16.8.3) срабатывает только на ПОЛНОМ совпадении.
+        // Пока маркер неполный, он успевал уйти в printf и в TTS — в логе
+        // это видно как "».<|eot_id|". Придерживаем хвост, который является
+        // НЕПОЛНЫМ префиксом любого антипромпта, до прихода следующего токена.
+        // Буфер живёт на уровень хода и ограничен 64 байтами по построению.
+        std::string pending_visible_tail;
+        auto partial_marker_tail_len = [&](const std::string& buf) -> size_t {
+            if (buf.empty()) return 0;
+            // 64 байта покрывают самый длинный маркер
+            // ("<|start_header_id|>assistant" = 27) с запасом.
+            const size_t max_len = std::min(buf.size(), static_cast<size_t>(64));
+            for (size_t len = max_len; len > 0; --len) {
+                const size_t off = buf.size() - len;
+                for (const std::string& m : antiprompts) {
+                    // m.size() > len — нужен именно НЕПОЛНЫЙ префикс:
+                    // полный маркер уже обработан в 23.16.8.3 / 23.16.8.7.
+                    if (m.size() <= len) continue;
+                    if (m.compare(0, len, buf, off, len) == 0) return len;
+                }
+            }
+            return 0;
+        };
         llama_sampler_reset(smpl);
         llama_sampler_reset(smpl_high_temp);
         if (smpl_regen) llama_sampler_reset(smpl_regen);
@@ -8363,6 +8490,37 @@ int run(int argc, char** argv) {
                             }
                         }
                     }
+                    // WHY: складываем видимый поток в буфер и выпускаем
+                    // только ту часть, которая НЕ может оказаться началом
+                    // служебного маркера. Огрызок "<|eot_id|" больше не
+                    // попадает ни в консоль, ни в text_to_speak, ни в
+                    // antiprompt_accumulator — он ждёт продолжения.
+                    pending_visible_tail += visible_token;
+                    {
+                        // WHY: 23.16.8.7 сравнивает СУФФИКС выпущенного потока.
+                        // Если хвост уже заканчивается ПОЛНЫМ антипромптом,
+                        // придерживать его нельзя: пока он в буфере, суффикс не
+                        // совпадает, а после прихода '\n' не совпадёт вовсе —
+                        // «голый» антипромпт "Имя:" перестанет срабатывать и
+                        // модель допишет реплику за пользователя. Полный маркер
+                        // выпускаем сразу (KV-откат и обрезка TTS отработают в
+                        // 23.16.8.7), неполный префикс — держим.
+                        bool full_marker = false;
+                        for (const std::string& m : antiprompts) {
+                            if (m.empty() || m.size() > pending_visible_tail.size()) continue;
+                            if (pending_visible_tail.compare(
+                                    pending_visible_tail.size() - m.size(), m.size(), m) == 0) {
+                                full_marker = true;
+                                break;
+                            }
+                        }
+                        size_t hold = full_marker
+                            ? 0
+                            : partial_marker_tail_len(pending_visible_tail);
+                        size_t emit_len = pending_visible_tail.size() - hold;
+                        visible_token = pending_visible_tail.substr(0, emit_len);
+                        pending_visible_tail.erase(0, emit_len);
+                    }
                     if (!visible_token.empty()) {
                         std::lock_guard<std::recursive_mutex> lock(g_console_mutex);
                         if (!bot_prefix_printed) {
@@ -8373,7 +8531,6 @@ int run(int argc, char** argv) {
                         fflush(stdout);
                         tokens_in_reply++;
                     }
-
                     text_to_speak += visible_token;
                     full_response_text += visible_token;
                     antiprompt_accumulator += visible_token;
@@ -8992,9 +9149,43 @@ int run(int argc, char** argv) {
         // они уже не будут дополнены. Очищаем, чтобы не «перетекли» в
         // следующий ход.
         pending_utf8_bytes.clear();
+        // WHY: в буфере по построению лежит ТОЛЬКО неполный префикс
+        // маркера. Ход закончился — продолжения не будет, печатать и
+        // озвучивать огрызок нечего. Молча сбрасываем, чтобы он не
+        // «перетёк» в следующий ход.
         InterruptReason local_reason = g_interrupt_reason.load();
         bool was_interrupted_final = (local_reason != InterruptReason::NONE ||
-                                       g_interrupt_processed.load());
+                                        g_interrupt_processed.load());
+        // WHY: в буфере лежит неполный префикс антипромпта, а это не только
+        // разметка: "Эмма" — тоже префикс "Эмма:". Молчаливый сброс съедал
+        // последнее слово ответа («Меня зовут Эмма») — оно не попадало ни в
+        // консоль, ни в TTS. Признак служебного огрызка — '<' или '|': такой
+        // хвост дропаем и логируем. Обычный текст дописываем в хвост хода ДО
+        // финального enqueue ниже. При прерывании не дописываем: статус
+        // [int]/[stop] уже напечатан в 23.16.1, второй префикс был бы мусором.
+        if (!pending_visible_tail.empty()) {
+            const bool looks_like_markup =
+                pending_visible_tail.find('<') != std::string::npos ||
+                pending_visible_tail.find('|') != std::string::npos;
+            if (!looks_like_markup && !was_interrupted_final) {
+                {
+                    std::lock_guard<std::recursive_mutex> lock(g_console_mutex);
+                    if (!bot_prefix_printed) {
+                        print_bot_prefix(current_bot_name);
+                        bot_prefix_printed = true;
+                    }
+                    printf("%s", pending_visible_tail.c_str());
+                    fflush(stdout);
+                }
+                text_to_speak += pending_visible_tail;
+                full_response_text += pending_visible_tail;
+                antiprompt_accumulator += pending_visible_tail;
+            } else if (params.verbose) {
+                fprintf(stderr, "[HoldBack] Отброшен хвост: '%s'\n",
+                        pending_visible_tail.c_str());
+            }
+            pending_visible_tail.clear();
+        }
         if (was_interrupted_final) {
             text_to_speak = "";
             if (local_reason != InterruptReason::VAD_SPEECH) audio.clear();
