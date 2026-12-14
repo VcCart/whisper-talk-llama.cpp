@@ -35,7 +35,7 @@
 //       voice_ms. Потолок — 30 с (размер audio_async).
 //
 // Прочие инварианты:
-//   • TtsRequest = один HTTP-запрос. Разбиение — до enqueue (см. 18.2).
+//   • TtsRequest = один HTTP-запрос. Разбиение на чанки — в 23.16.8.8.
 //   • Прерывание ставит g_interrupt_reason и НЕ трогает TTS-очередь.
 //     Чистка очереди и семафора — только в 23.16.1 (единая точка).
 //   • «Стоп» — отдельный случай: g_tts_muted + ожидание g_tts_busy.
@@ -357,6 +357,16 @@ std::atomic<bool> g_command_in_progress{ false };
 // --- 3.29. Заголовок консольного окна ---
 static std::string g_last_console_title = "";
 static std::mutex g_console_title_mutex;
+
+// --- 3.30. Альтернативный промпт (Лео) и флаг ленивой загрузки ---
+// Уровень файла, а не run(): блок выгрузки промпта Лео (после возврата
+// к Эмме) находится в другой области видимости. Глобальные переменные
+// не требуют захвата в лямбдах и видны во всём файле. Ленивая загрузка:
+// call_leo читает файл при alt_prompt_loaded == false; после возврата
+// к Эмме строка очищается, флаг сбрасывается — в памяти остаётся
+// только промпт Эммы (требование Т2).
+static std::string alt_prompt = "";
+static bool alt_prompt_loaded = false;
 
 
 // ============================================================================
@@ -1744,6 +1754,12 @@ bool whisper_params_parse(int argc, char** argv, whisper_params& params) {
             return false;
         }
     }
+    // Нормализация google_url: URL собирется как google_url + "google?q=...".
+    // Без хвостового слэша «http://localhost:8003» дал бы
+    // «http://localhost:8003google?q=...» — поиск молча ломался.
+    if (!params.google_url.empty() && params.google_url.back() != '/') {
+        params.google_url += '/';
+    }
     return true;
 }
 
@@ -1848,24 +1864,60 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
     trim(sanitizedInput);
 
     if (command == "google") {
-        static const std::unordered_set<std::string> prefixNeedles = {
-            "Погугли", "погугли", "гугли", "гугл", "угли", "углe",
-            "По гугле", "По угли"
-        };
-        for (const auto& prefix : prefixNeedles) {
-            if (sanitizedInput.size() >= prefix.size() &&
-                sanitizedInput.compare(0, prefix.length(), prefix) == 0) {
-                size_t base = prefix.length();
-                while (base < sanitizedInput.size()) {
-                    unsigned char ch = static_cast<unsigned char>(sanitizedInput[base]);
-                    if (std::isspace(ch) || ch == ':') { ++base; }
-                    else { break; }
+        // Единый список триггеров поиска — надмножество google_prefixes и
+        // google_word_only из 23.12. Все needles в нижнем регистре:
+        // sanitizedInput приходит сюда уже в LowerCase (23.11).
+        // «угле» — кириллица; прежний «углe» содержал латинскую 'e' (U+0065)
+        // и не совпадал никогда. Триггер ищется в ЛЮБОМ месте фразы
+        // («Эмма, погугли курс евро»), а не только в начале.
+        static const std::vector<std::string> trigger_words = [] {
+            std::vector<std::string> v = {
+                "погугли", "загугли", "нагугли", "гугли", "гугл",
+                "угли", "угле", "гугле", "поищи", "поиск", "найди",
+                "по гугли", "по гугле", "по угли",
+                "google", "search", "find"
+            };
+            // Длинные первыми: «по гугле» проверяется раньше «гугле»,
+            // «погугли» раньше «угли».
+            std::sort(v.begin(), v.end(),
+                [](const std::string& a, const std::string& b) {
+                    return a.size() > b.size();
+                });
+            return v;
+        }();
+        size_t trig_start = std::string::npos;
+        size_t trig_end = std::string::npos;
+        for (const auto& tw : trigger_words) {
+            size_t p = 0;
+            while ((p = sanitizedInput.find(tw, p)) != std::string::npos) {
+                // Границы слова: «угли» внутри «погугли», «гугл» внутри
+                // «гуглина» триггером не считаются.
+                bool left_ok = is_utf8_word_boundary(sanitizedInput, p);
+                size_t end_p = p + tw.size();
+                bool right_ok = true;
+                if (end_p < sanitizedInput.size()) {
+                    right_ok = !utf8_is_word_char(
+                        utf8_first_char(sanitizedInput.substr(end_p)));
                 }
-                pos = base;
-                startsWithPrefix = true;
-                break;
+                if (left_ok && right_ok) {
+                    trig_start = p;
+                    trig_end = end_p;
+                    break;
+                }
+                p = end_p;
             }
+            if (trig_end != std::string::npos) break;
         }
+        if (trig_end != std::string::npos) {
+            std::string query = sanitizedInput.substr(trig_end);
+            trim(query);
+            if (!query.empty()) return query;
+            // Триггер в конце («курс доллара, погугли») — берём всё до него.
+            query = sanitizedInput.substr(0, trig_start);
+            trim(query);
+            return query;
+        }
+        // Триггер не найден — дальше сработает старый fallback find(command).
     }
 
     if (!startsWithPrefix) {
@@ -1928,6 +1980,101 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
     }
 
     return textHeardTrimmed.substr(pos);
+}
+
+
+// --- 11.4. Умная обработка ответа поискового сервера ---
+// Назначение: превратить сырой ответ /google в компактную однострочную
+//   справку для контекста Эммы. Модель про поисковый сервер не знает —
+//   она видит только сами данные.
+// Правила:
+//   • пустой ответ или служебная фраза отказа → "" (в 23.15 превратится
+//     в честное «получить не удалось»);
+//   • переводы строк → "; " (новости приходят списком);
+//   • схлопывание лишних пробелов, обрезка по границе слова с защитой
+//     UTF-8 (старый substr(0,500) мог резать кириллицу посреди буквы).
+static std::string make_search_digest(const std::string& raw) {
+    std::string s = raw;
+    trim(s);
+    if (s.empty()) return "";
+
+    // Детект отказа/заглушки сервера: данных нет — Эмма честно так и скажет.
+    // WHY: маркеры проверяются ТОЛЬКО на коротком ответе (<=200 символов).
+    // Заглушка сервера — короткий текст отказа. Подстрока «Не удалось»
+    // внутри ДЛИННОГО валидного ответа (заголовок новости про валюту)
+    // раньше убивала весь дайджест: Эмма говорила «получить не удалось»,
+    // хотя сервер вернул данные.
+    static const std::vector<std::string> fail_markers = {
+        "Извините", "временно недоступн", "Пустой запрос", "Не удалось"
+    };
+    if (utf8_length(s) <= 200) {
+        for (const auto& m : fail_markers) {
+            if (s.find(m) != std::string::npos) return "";
+        }
+    }
+
+    // Мусорный формат: HTML-страница ошибки или текст без единой цифры.
+    // Курсы валют/крипты всегда содержат цифры; HTML означает, что вернулась
+    // страница ошибки, а не данные. В обоих случаях — честный отказ,
+    // а не пересказ мусора моделью.
+    if (s.find("<html") != std::string::npos ||
+        s.find("<HTML") != std::string::npos ||
+        s.find("<!DOCTYPE") != std::string::npos ||
+        s.find("<body") != std::string::npos) {
+        return "";
+    }
+    if (s.find_first_of("0123456789") == std::string::npos) {
+        return "";
+    }
+
+    // Переводы строк → "; ".
+    s = string_replace_all(s, "\r\n", "; ");
+    s = string_replace_all(s, "\n", "; ");
+    s = string_replace_all(s, "\r", "; ");
+
+    // Схлопываем повторяющиеся пробелы.
+    std::string out;
+    bool prev_space = false;
+    for (char c : s) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!prev_space) { out += ' '; prev_space = true; }
+        } else {
+            out += c;
+            prev_space = false;
+        }
+    }
+    trim(out);
+    if (out.empty()) return "";
+
+    // Спецтокены шаблона из данных сервера вырезаем: инъекция должна быть
+    // чистым текстом, иначе модель примет их за разметку хода.
+    static const std::regex re_special_token(R"(<\|[^|]*\|>)", std::regex::ECMAScript);
+    try {
+        out = std::regex_replace(out, re_special_token, "");
+    } catch (const std::regex_error&) {
+        out = string_replace_all(out, "<|eot_id|>", "");
+        out = string_replace_all(out, "<|start_header_id|>", "");
+        out = string_replace_all(out, "<|end_header_id|>", "");
+    }
+    trim(out);
+    if (out.empty()) return "";
+
+    // Ограничение длины: контексту можно чуть больше, чем TTS (800 знаков).
+    const size_t MAX_SEARCH_CHARS = 800;
+    if (out.length() > MAX_SEARCH_CHARS) {
+        size_t cut = out.find_last_of(' ', MAX_SEARCH_CHARS);
+        if (cut == std::string::npos || cut < MAX_SEARCH_CHARS / 2) {
+            cut = MAX_SEARCH_CHARS;
+            // Не резать посреди UTF-8 символа.
+            while (cut > 0 &&
+                   (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) {
+                --cut;
+            }
+        }
+        out = out.substr(0, cut);
+        trim(out);
+    }
+    return out;
 }
 
 
@@ -1998,16 +2145,15 @@ std::string send_curl(std::string url) {
         long http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
+        // WHY безусловный лог: send_curl используется только для поиска
+        // (23.13). Без --verbose сервер мог лежать молча — пользователь
+        // видел лишь «не нашла» без причины. Ошибки редки, спама не будет.
         if (res != CURLE_OK) {
-            if (g_verbose_mode.load()) {
-                fprintf(stderr, "[cURL] Ошибка GET-запроса: %s\n",
-                        curl_easy_strerror(res));
-            }
+            fprintf(stderr, "[cURL] Ошибка GET-запроса: %s\n",
+                    curl_easy_strerror(res));
             readBuffer.clear();
         } else if (http_code != 200) {
-            if (g_verbose_mode.load()) {
-                fprintf(stderr, "[cURL] HTTP %ld для %s\n", http_code, url.c_str());
-            }
+            fprintf(stderr, "[cURL] HTTP %ld для %s\n", http_code, url.c_str());
             readBuffer.clear();
         }
 
@@ -3540,7 +3686,7 @@ static std::string strip_dialog_prefixes(const std::string& text,
 // ============================================================================
 // Назначение: send_tts_async — единственная точка, где видимый текст
 //   проходит нормализацию под XTTS. Один вызов = один HTTP-запрос.
-//   Разбиение на чанки делается до очереди (enqueue_tts_maybe_split).
+//   Разбиение на чанки делается в 23.16.8.8 (по предложениям).
 //
 // Инварианты:
 //   • g_tts_muted / g_cancel_tts_requests → немедленный выход.
@@ -4163,7 +4309,7 @@ static void send_tts_async(const TtsRequest& req) {
 //   Основной цикл не блокируется на HTTP-запросах и продолжает генерировать.
 //
 // Инварианты:
-//   • TtsRequest = один HTTP-запрос. Разбиение по '\n' — до очереди (18.2).
+//   • TtsRequest = один HTTP-запрос. Разбиение на чанки — в 23.16.8.8.
 //   • g_tts_busy = true на время HTTP; g_tts_queue_cv.wait_for(100ms).
 //   • При g_cancel_tts_requests или g_tts_muted — запрос пропускается.
 //   • g_last_tts_text обновляется здесь (update_last=true) — только то,
@@ -4200,35 +4346,6 @@ static void enqueue_tts(TtsRequest req, bool update_last = true) {
     g_tts_queue.push_back(std::move(req));
     g_tts_queue_cv.notify_one();
 }
-
-
-// --- 18.2. Постановка с разбиением по '\n' ---
-// Один TtsRequest = один HTTP. Если текст содержит '\n',
-// разбиваем на несколько TtsRequest ДО очереди.
-static void enqueue_tts_maybe_split(TtsRequest req) {
-    if (req.text.find('\n') == std::string::npos) {
-        enqueue_tts(std::move(req));
-        return;
-    }
-    std::string current;
-    for (char c : req.text) {
-        if (c == '\n') {
-            if (!current.empty()) {
-                TtsRequest r = req;
-                r.text = current;
-                enqueue_tts(std::move(r));
-            }
-            current.clear();
-        } else {
-            current += c;
-        }
-    }
-    if (!current.empty()) {
-        req.text = std::move(current);
-        enqueue_tts(std::move(req));
-    }
-}
-
 
 // --- 18.3. Очистка очереди ---
 static void clear_tts_queue() {
@@ -5421,26 +5538,15 @@ int run(int argc, char** argv) {
     std::string current_voice = default_voice;
     std::string current_prompt = default_prompt;
 
-    // --- 22.17. Альтернативный промпт (Лео) ---
+    // --- 22.17. Альтернативный промпт (Лео) — ЛЕНИВАЯ ЗАГРУЗКА ---
+    // При старте в памяти держим ТОЛЬКО промпт основного бота. Файл Лео
+    // читается при ПЕРВОМ УСПЕШНОМ вызове call_leo (23.13) и кэшируется
+    // в alt_prompt. Не прочитался (лок/антивирус) — попытка повторяется
+    // при каждом следующем вызове, пока alt_prompt пуст.
+    // Вызов Лео возможен только при включённом --multi-chars (детектор
+    // в 23.12), поэтому без флага файл не читается вовсе — в памяти
+    // всегда ровно один промпт/контекст.
     std::string alt_prompt = "";
-    if (!params.alt_prompt_file.empty()) {
-        std::ifstream file(params.alt_prompt_file);
-        if (file.is_open()) {
-            std::copy(std::istreambuf_iterator<char>(file),
-                    std::istreambuf_iterator<char>(),
-                    std::back_inserter(alt_prompt));
-            alt_prompt = string_replace_all(alt_prompt, "{0}", params.person);
-            alt_prompt = string_replace_all(alt_prompt, "{1}", LEO_NAME);
-            alt_prompt = string_replace_all(alt_prompt, "{4}", chat_symb);
-            if (params.verbose) {
-                fprintf(stderr, "[Prompts] Загружен альт-промпт для Лео\n");
-            }
-        }
-        else {
-            fprintf(stderr, "Warning: alt-prompt-file '%s' not found\n",
-                    params.alt_prompt_file.c_str());
-        }
-    }
 
     // --- 22.18. Подстановка плейсхолдеров в основной промпт ---
     // Плейсхолдеры — только имена и служебные символы. Семантику
@@ -5914,6 +6020,14 @@ int run(int argc, char** argv) {
     // --- 22.33. Заголовок окна ---
     update_console_title(current_bot_name, "Listening");
 
+    // --- 22.34.1. Кэш последнего ответа «погугли» ---
+    // Регенерация «погугли»-хода должна видеть ТЕ ЖЕ данные, что и
+    // оригинальный ход: regen не опрашивает сервер повторно, а без инъекции
+    // модель отвечает на голую команду «погугли …» и выдумывает цифры.
+    // Обновляется в 23.13, читается в regen (23.13).
+    std::string last_search_query = "";
+    std::string last_search_data = "";
+
     // --- 22.34. Стартовое приглашение ---
     print_user_prompt(params.person);
 
@@ -6245,6 +6359,12 @@ int run(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         std::string text_heard = "";
         user_typed_this = false;
+        // Данные «погугли» для ТЕКУЩЕГО хода: заполняются в 23.13,
+        // используются и очищаются в 23.15. Живут одну итерацию цикла.
+        std::string turn_search_query;
+        std::string turn_search_data;
+        bool turn_has_search = false;
+        bool turn_replica_printed = false;
 
         // --- 23.1. Автопродолжение после barge-in ---
         // g_pending_continue_request ставится audio-потоком (20.12) при
@@ -6385,9 +6505,15 @@ int run(int argc, char** argv) {
         }
 
         // --- 23.6. Wake command (если задан) ---
+        // WHY: сравнение в нижнем регистре. Whisper капитайзит первое слово
+        // («Эмма включись»), регистрозависимое find != 0 отбрасывало реплику.
+        // LowerCase сохраняет байтовую длину, substr по длине wake_lower
+        // корректен.
         if (!params.wake_cmd.empty() && !force_speak) {
-            if (text_heard.find(params.wake_cmd) != 0) continue;
-            text_heard = text_heard.substr(params.wake_cmd.length());
+            std::string heard_lower = LowerCase(text_heard);
+            std::string wake_lower = LowerCase(params.wake_cmd);
+            if (heard_lower.find(wake_lower) != 0) continue;
+            text_heard = text_heard.substr(wake_lower.length());
             trim(text_heard);
         }
 
@@ -6670,7 +6796,9 @@ int run(int argc, char** argv) {
                         break;
                     }
                 }
-                if (is_leo) {
+                // WHY: Лео существует только при включённом --multi-chars.
+                // Без флага «позови Лео» — обычная реплика для Эммы.
+                if (is_leo && params.multi_chars) {
                     user_command = "call_leo";
                 } else {
                  std::string bot_name_lower = LowerCase(default_bot_name);
@@ -6803,41 +6931,44 @@ int run(int argc, char** argv) {
         //      (is_high_priority || new_command_allowed). Если команда
         //      отбрасывалась по new_command_allowed, "стоп" (g_tts_muted = true)
         //      отменялся необработанной командой — TTS снова включался.
-        if (!user_command.empty() && (is_high_priority || new_command_allowed)) {
+        if (!user_command.empty() && (is_high_priority || new_command_allowed ||
+                                user_command == "google")) {
             g_tts_muted.store(false);
             g_cancel_tts_requests.store(false);
             std::string dummy; allow_xtts_file(dummy, 1);
         }
 
         // ---- google ----
-        // D1: clear_snapshot_only(), а не clear_pending_and_snapshot():
-        //     пользователь мог говорить во время HTTP, его речь не
-        //     должна теряться.
-        if (user_command == "google" && (is_high_priority || new_command_allowed)) {
+        // Найденные данные попадают в КОНТЕКСТ хода (turn_search_* → 23.15):
+        // Эмма видит их как часть реплики и отвечает сама. Сырой ответ
+        // сервера в TTS больше не идёт. D1 сохранён: эпоха хода не меняется,
+        // речь, накопленная во время HTTP, не теряется.
+        // WHY без rate-limit: google не меняет контекст и состояние хода (D1).
+        // Отказ при new_command_allowed == 0 превращал «погугли X» в обычную
+        // генерацию без данных сервера — Эмма отвечала «из головы»
+        // (тихая галлюцинация курса). Остальные команды ограничены как раньше.
+        if (user_command == "google") {
             g_command_in_progress.store(true);
             std::string query = ParseCommandAndGetKeyword(text_heard_trimmed, "google");
             trim(query);
             if (!query.empty()) {
                 show_user_replica(text_heard, "google", user_input_from_keyboard);
+                turn_replica_printed = true;
                 std::string url = params.google_url + "google?q=" + UrlEncode(query);
                 std::string google_resp = send_curl(url);
-                std::string out_text;
-                if (!google_resp.empty()) {
-                    if (google_resp.length() > 500) {
-                        google_resp = google_resp.substr(0, 500);
-                        size_t last_space = google_resp.find_last_of(' ');
-                        if (last_space != std::string::npos && last_space > 400)
-                            google_resp = google_resp.substr(0, last_space);
-                    }
-                    out_text = "Поиск показал: " + google_resp;
-                } else {
-                    out_text = "Не удалось найти информацию";
+                std::string digest = make_search_digest(google_resp);
+                // Данные — в контекст этого хода. TTS здесь не вызываем:
+                // ответ сформирует сама Эмма в 23.14/23.15.
+                turn_search_query = query;
+                turn_search_data = digest;
+                turn_has_search = true;
+                // Кэш для regen этого хода (22.34.1 → 23.13 regen).
+                last_search_query = query;
+                last_search_data = digest;
+                if (params.verbose) {
+                    fprintf(stderr, "[Search] запрос='%s', данных=%zu симв.\n",
+                            query.c_str(), digest.size());
                 }
-                print_replica(C_BOT, current_bot_name, out_text, "tts");
-                // C4: очищаем g_last_tts_text перед enqueue, чтобы repeat
-                // не озвучил предыдущий ответ.
-                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
-                enqueue_tts_maybe_split(make_tts_req(out_text));
             }
             new_command_allowed = 0;
             last_command_time = std::chrono::steady_clock::now();
@@ -6846,23 +6977,68 @@ int run(int argc, char** argv) {
             // Если пользователь уже заговорил поверх google-HTTP,
             // слепой audio.clear() стирал начало фразы из кольцевого
             // буфера — Whisper распознавал «со второго слова».
-            // Речь, накопленная ДО HTTP, сидит в g_accumulated_text
-            // (D1) и не страдает; активную не трогаем — VAD сам
-            // сегментирует её в 20.11 и положит в аккумулятор.
             if (!g_speech_active.load()) audio.clear();
-            g_bot_state.store(BotState::IDLE);
+            g_command_in_progress.store(false);
+            if (query.empty()) {
+                // Пустой запрос — тихо ждём следующей реплики (как раньше).
+                g_bot_state.store(BotState::IDLE);
+                g_interrupt_reason.store(InterruptReason::NONE);
+                g_interrupt_processed.store(false);
+                update_console_title(current_bot_name, "Listening");
+                fflush(stdout);
+                print_user_prompt(params.person);
+                continue;
+            }
+            // Проваливаемся в 23.14: «погугли …» идёт как обычный ход,
+            // к реплике прицепятся найденные данные (23.15).
             g_interrupt_reason.store(InterruptReason::NONE);
             g_interrupt_processed.store(false);
-            update_console_title(current_bot_name, "Listening");
-            fflush(stdout);
-            g_command_in_progress.store(false);
-            print_user_prompt(params.person);
-            continue;
+            user_command.clear();
         }
 
         // ---- call_leo ----
         if (user_command == "call_leo" && (is_high_priority || new_command_allowed)) {
             g_command_in_progress.store(true);
+
+            // ЛЕНИВАЯ ЗАГРУЗКА промпта Лео: файл читается при ПЕРВОМ
+            // УСПЕШНОМ вызове, а не при старте. Пока alt_prompt пуст —
+            // попытка чтения повторяется при каждом вызове: файл мог быть
+            // временно недоступен и не должен «навсегда» отключать Лео.
+            if (alt_prompt.empty()) {
+                if (!params.alt_prompt_file.empty()) {
+                    std::ifstream file(params.alt_prompt_file);
+                    if (file.is_open()) {
+                        std::copy(std::istreambuf_iterator<char>(file),
+                                  std::istreambuf_iterator<char>(),
+                                  std::back_inserter(alt_prompt));
+                        alt_prompt = string_replace_all(alt_prompt, "{0}", params.person);
+                        alt_prompt = string_replace_all(alt_prompt, "{1}", LEO_NAME);
+                        alt_prompt = string_replace_all(alt_prompt, "{4}", chat_symb);
+                        if (params.verbose) {
+                            fprintf(stderr, "[Prompts] Промпт Лео загружен (по вызову)\n");
+                        }
+                    }
+                    else {
+                        fprintf(stderr, "Warning: alt-prompt-file '%s' not found\n",
+                                params.alt_prompt_file.c_str());
+                    }
+                }
+            }
+            // Защита: без промпта Лео переключение отменяется, контекст
+            // Эммы не трогается. Раньше пустой alt_prompt стирал личность.
+            if (alt_prompt.empty()) {
+                fprintf(stderr, "[call_leo] Промпт Лео недоступен, остаёмся в Эмме\n");
+                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
+                enqueue_tts(make_tts_req("Лео сейчас недоступен"));
+                audio.clear();
+                g_bot_state.store(BotState::IDLE);
+                g_interrupt_reason.store(InterruptReason::NONE);
+                g_interrupt_processed.store(false);
+                g_command_in_progress.store(false);
+                print_user_prompt(params.person);
+                continue;
+            }
+
             clear_pending_and_snapshot();
 
             // WHY: сохраняем предыдущее имя для корректного обновления
@@ -6870,7 +7046,8 @@ int run(int argc, char** argv) {
             // а новое не добавляется — детектор не ловит "Лео: ".
             std::string prev_bot_name = current_bot_name;
             current_bot_name = LEO_NAME;
-            current_voice = LEO_VOICE;
+            // Голос один на всё приложение: Лео говорит голосом Эммы.
+            // Переключение current_voice = LEO_VOICE убрано.
             current_prompt = alt_prompt;
             g_sanitize_bot = LEO_NAME;
             // Обновляем антипромпты имени бота: удаляем старое в ОБОИХ
@@ -6923,11 +7100,18 @@ int run(int argc, char** argv) {
             g_reset_cv.notify_all();
 
             if (!rebuild_ok) {
-                fprintf(stderr, "[call_leo] ERROR: KV rebuild failed\n");
+                fprintf(stderr, "[call_default] ERROR: KV rebuild failed\n");
                 g_command_in_progress.store(false);
                 print_user_prompt(params.person);
                 continue;
             }
+
+            // Выгрузка промпта Лео (требование Т2): после возврата к Эмме
+            // строка его промпта не остаётся в памяти. KV уже пересобран
+            // rebuild_kv_from_current_prompt выше; следующий call_leo
+            // перечитает файл заново (alt_prompt_loaded = false).
+            alt_prompt.clear();
+            alt_prompt_loaded = false;
 
             // C4: очищаем g_last_tts_text перед enqueue.
             { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
@@ -6949,6 +7133,15 @@ int run(int argc, char** argv) {
         if (user_command == "call_default" && (is_high_priority || new_command_allowed)) {
             g_command_in_progress.store(true);
             clear_pending_and_snapshot();
+
+            // Выгрузка промпта Лео (требование Т2): после возврата к Эмме
+            // строка его промпта не остаётся в памяти. KV уже пересобирает
+            // rebuild_kv_from_current_prompt ниже; следующий call_leo
+            // перечитает файл заново (alt_prompt_loaded = false).
+            // alt_prompt / alt_prompt_loaded объявлены на уровне файла (3.30):
+            // блок выгрузки после возврата к Эмме лежит в другой области
+            // видимости. Локальных объявлений здесь больше нет — дубль
+            // затенял бы глобальные переменные и распадал состояние.
 
             // WHY: аналогично call_leo — обновляем антипромпт имени бота.
             std::string prev_bot_name = current_bot_name;
@@ -7108,11 +7301,47 @@ int run(int argc, char** argv) {
                 show_user_replica(text_heard, "regen", user_input_from_keyboard);
                 print_replica(C_BOT, current_bot_name,
                     "Нечего переделывать — история усечена", "");
+                // C4: очищаем g_last_tts_text перед enqueue — «повтори» после
+                // отказа regen не должно озвучивать старый ответ.
+                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
+                enqueue_tts(make_tts_req("Нечего переделывать — история усечена"));
                 audio.clear();
                 print_user_prompt(params.person);
                 continue;
             }
 
+            // «Погугли»-ход при regen: текст user turn — команда «погугли …»,
+            // данные сервера жили только в turn_search_* прошлой итерации.
+            // Без повторной инъекции модель ответит на голую команду и начнёт
+            // выдумывать. Кэш 22.34.1 возвращает ровно те же данные (включая
+            // честный отказ, если сервер тогда молчал). Запрос извлекаем из
+            // восстановленного text_heard, а не из text_heard_trimmed —
+            // в нём сейчас слово «перегенерируй».
+            {
+                std::string regen_lower = LowerCase(text_heard);
+                trim(regen_lower);
+                bool regen_is_google = false;
+                for (const auto& var : google_prefixes) {
+                    if (starts_with_prefix(regen_lower, var)) {
+                        regen_is_google = true;
+                        break;
+                    }
+                }
+                if (!regen_is_google) {
+                    for (const auto& var : google_word_only) {
+                        if (contains_word(regen_lower, var)) {
+                            regen_is_google = true;
+                            break;
+                        }
+                    }
+                }
+                if (regen_is_google) {
+                    turn_search_query = ParseCommandAndGetKeyword(regen_lower, "google");
+                    trim(turn_search_query);
+                    turn_search_data = last_search_data;
+                    turn_has_search = true;
+                }
+            }
             show_user_replica(text_heard, "regen", user_input_from_keyboard);
             display_text_for_ui = text_heard;
             force_speak = false;
@@ -7142,6 +7371,10 @@ int run(int argc, char** argv) {
             }
             else {
                 print_replica(C_BOT, current_bot_name, "Нечего повторять", "");
+                // C4: очищаем g_last_tts_text перед enqueue — пустой «повтори»
+                // не должен оставлять старый текст под следующий «повтори».
+                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
+                enqueue_tts(make_tts_req("Нечего повторять"));
             }
             new_command_allowed = 0;
             last_command_time = std::chrono::steady_clock::now();
@@ -7459,7 +7692,9 @@ int run(int argc, char** argv) {
             if (past_prev_arr.size() > MAX_PAST_PREV_SIZE)
                 past_prev_arr.erase(past_prev_arr.begin());
 
-            if (user_command != "regenerate") {
+            // turn_replica_printed: реплику для хода «погугли» уже напечатал
+            // блок google (23.13, статус [google]) — повторно не печатаем.
+            if (user_command != "regenerate" && !turn_replica_printed) {
                 show_user_replica(text_heard, "", user_input_from_keyboard);
             }
         }
@@ -7567,6 +7802,24 @@ int run(int argc, char** argv) {
                             "НЕ произноси эту справку как часть ответа.]\n"
                             "Реплика пользователя: " + safe_user_text;
                         }
+                }
+
+                // Результаты «погугли» → в user turn. Эмма не знает про
+                // поисковый сервер: она видит найденное как часть реплики
+                // {0} и отвечает сама, как в обычном разговоре. Если данных
+                // нет — честно скажет, что не нашла.
+                if (turn_has_search) {
+                    if (turn_search_data.empty()) {
+                        safe_user_text += "\n[Данные по запросу «" + turn_search_query
+                            + "» получить не удалось. Скажи об этом коротко.]";
+                    } else {
+                        safe_user_text += "\n[Найдено в интернете по запросу «"
+                            + turn_search_query + "»: " + turn_search_data
+                            + ". Используй эти данные в ответе.]";
+                    }
+                    turn_has_search = false;
+                    turn_search_data.clear();
+                    turn_search_query.clear();
                 }
 
                 auto append_part = [&](const std::string& part, bool parse_special) {
@@ -8302,38 +8555,13 @@ int run(int argc, char** argv) {
                         }
                     }
 
-                    // --- 23.16.8.5. Мультиперсонажность ---
+                    // --- 23.16.8.5. (Мультиперсонажность — отключена) ---
+                    // Голос один на всё приложение (XTTS, Эмма). Прежняя
+                    // логика переключала голос на «Имя:» из ответа — при
+                    // отсутствующем голосе XTTS уходил в fallback. Флаг
+                    // --multi-chars теперь управляет ТОЛЬКО доступностью
+                    // Лео (детектор 23.12 / call_leo 23.13).
                     std::string visible_token = out_token_str;
-
-                    if (params.multi_chars && !visible_token.empty()) {
-                        std::string tail = full_response_text;
-                        if (tail.size() > 200) {
-                            tail = tail.substr(tail.size() - 200);
-                        }
-                        tail += visible_token;
-
-                        static const std::regex re_name(
-                            R"(\n([^\n:]{2,30}):)",
-                            std::regex::optimize);
-                        std::smatch m;
-                        if (std::regex_search(tail, m, re_name) && m.size() >= 2) {
-                            std::string candidate = m[1].str();
-                            trim(candidate);
-                            if (candidate.size() >= 2 && candidate.size() <= 30 &&
-                                candidate != params.person &&
-                                candidate != current_bot_name) {
-                                if (current_voice != candidate) {
-                                    if (g_verbose_mode.load()) {
-                                        fprintf(stderr, "[MultiChars] Голос "
-                                                "переключён: '%s' → '%s'\n",
-                                                current_voice.c_str(),
-                                                candidate.c_str());
-                                    }
-                                    current_voice = candidate;
-                                }
-                            }
-                        }
-                    }
 
                     // --- 23.16.8.6. Консоль ---
                     // WHY: Фильтрация reasoning-тегов и ИМЕНИ БОТА из консольного вывода.
