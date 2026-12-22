@@ -8152,9 +8152,27 @@ int run(int argc, char** argv) {
                                     (int)k_shift_enabled,
                                     (int)llama_memory_can_shift(mem));
                         }
+                        // WHY: порядок И1 — seq_rm по ЦЕЛЕВОЙ позиции с
+                        // проверкой результата, и только потом усечение
+                        // embd_inp (как в iSWA-ветке выше). Прежний код
+                        // резал embd_inp ДО seq_rm и игнорировал его
+                        // результат: при неудаче seq_rm embd_inp остался
+                        // бы усечённым при полном KV — тихая
+                        // рассинхронизация (И1 нарушена молча).
+                        bool rm_ok = llama_memory_seq_rm(mem, 0, n_keep, -1);
+                        if (!rm_ok) {
+                            fprintf(stderr,
+                                "[KShift] ERROR: seq_rm failed (can_shift "
+                                "fallback). Aborting turn.\n");
+                            done = true;
+                            was_interrupted = true;
+                            g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
+                            g_interrupt_processed.store(true);
+                            g_bot_state.store(BotState::IDLE);
+                            break;
+                        }
                         embd_inp.resize(std::min(static_cast<size_t>(n_keep),
                                                 embd_inp.size()));
-                        llama_memory_seq_rm(mem, 0, n_keep, -1);
                         n_past = static_cast<int>(embd_inp.size());
                         n_session_consumed = n_past;
                         session_tokens = embd_inp;
@@ -8221,9 +8239,32 @@ int run(int argc, char** argv) {
                             fprintf(stderr, "\n[KShift] Fallback: resize to n_keep=%d\n",
                                     n_keep);
                         }
+                        // WHY: тот же порядок И1, что в ветке can_shift=false.
+                        bool rm_ok = llama_memory_seq_rm(mem, 0, n_keep, -1);
+                        if (!rm_ok) {
+                            fprintf(stderr,
+                                "[KShift] ERROR: seq_rm failed (final "
+                                "fallback). Aborting turn.\n");
+                            done = true;
+                            was_interrupted = true;
+                            g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
+                            g_interrupt_processed.store(true);
+                            g_bot_state.store(BotState::IDLE);
+                            break;
+                        }
                         embd_inp.resize(std::min(static_cast<size_t>(n_keep),
                                                  embd_inp.size()));
-                        llama_memory_seq_rm(mem, 0, n_keep, -1);
+                        // WHY: синхронизация буферов хода с усечённым
+                        // контекстом — как в ветке can_shift=false выше:
+                        // «хвост» старой эпохи не должен уходить в XTTS,
+                        // самплеры не должны считать на устаревшем состоянии.
+                        token_accumulator.clear();
+                        last_output_buffer.clear();
+                        last_output_needle.clear();
+                        tts_smart_buffer.clear();
+                        llama_sampler_reset(smpl);
+                        llama_sampler_reset(smpl_high_temp);
+                        if (smpl_regen) llama_sampler_reset(smpl_regen);
                         for (int& p : past_prev_arr) {
                             if (p > n_keep) p = n_keep;
                         }
@@ -9416,7 +9457,12 @@ int run(int argc, char** argv) {
         }
         if (was_interrupted_final) {
             text_to_speak = "";
-            if (local_reason != InterruptReason::VAD_SPEECH) audio.clear();
+            // WHY: guarded clear — кольцевой буфер стирается ТОЛЬКО когда
+            // пользователь не говорит. При HOTKEY_STOP/MANUAL_STOP во время
+            // активной речи (g_speech_active) прежний безусловный clear()
+            // срезал начало фразы («со второго слова»). Для VAD_SPEECH
+            // поведение прежнее: речь активна — буфер не трогаем.
+            if (!g_speech_active.load()) audio.clear();
             g_interrupt_reason.store(InterruptReason::NONE);
             g_interrupt_processed.store(false);
             g_bot_state.store(BotState::IDLE);
