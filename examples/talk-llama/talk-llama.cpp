@@ -301,8 +301,6 @@ std::atomic<bool> g_pending_continue_request{ false };
 std::atomic<bool> g_regen_pending{ false };
 
 // --- 3.24. Константы ---
-const std::string LEO_NAME  = "Лео";
-const std::string LEO_VOICE = "Лео";
 const std::string DEFAULT_CHAT_SYMB = ": ";
 
 // --- 3.25. Именованные константы ---
@@ -357,17 +355,6 @@ std::atomic<bool> g_command_in_progress{ false };
 // --- 3.29. Заголовок консольного окна ---
 static std::string g_last_console_title = "";
 static std::mutex g_console_title_mutex;
-
-// --- 3.30. Альтернативный промпт (Лео) и флаг ленивой загрузки ---
-// Уровень файла, а не run(): блок выгрузки промпта Лео (после возврата
-// к Эмме) находится в другой области видимости. Глобальные переменные
-// не требуют захвата в лямбдах и видны во всём файле. Ленивая загрузка:
-// call_leo читает файл при alt_prompt_loaded == false; после возврата
-// к Эмме строка очищается, флаг сбрасывается — в памяти остаётся
-// только промпт Эммы (требование Т2).
-static std::string alt_prompt = "";
-static bool alt_prompt_loaded = false;
-
 
 // ============================================================================
 // 4. ПРЕДВАРИТЕЛЬНЫЕ ОБЪЯВЛЕНИЯ
@@ -1308,7 +1295,7 @@ static void whisper_log_filtered(ggml_log_level level, const char* text, void* u
 
 // --- 8.1. Fallback-личность (если --prompt-file не задан) ---
 // Минимальный нейтральный ассистент. Никакого пола, характера, ролей.
-// Правило про дату/время согласовано с prompt_talk_emma.txt / prompt_talk_leo.txt.
+// Правило про дату/время согласовано с prompt_talk_emma.txt.
 static const std::string k_fallback_persona_ru =
     "{0} разговаривает с {1}. {1} отвечает кратко и по существу, "
     "без списков, без скобок и без служебных меток. "
@@ -1395,7 +1382,6 @@ struct whisper_params {
     std::string xtts_url = "http://localhost:8020/";
     int sleep_before_xtts = 400;
     int split_after = 0;
-    bool multi_chars = false;
 
     // --- 9.7. Имена ---
     // Пол, характер, стиль — не здесь. Только имена, которые подставляются
@@ -1427,7 +1413,6 @@ struct whisper_params {
     bool push_to_talk = false;
     std::string google_url = "http://localhost:8003/";
     std::string prompt = "";
-    std::string alt_prompt_file = "";
     std::string instruct_preset = "";
     std::string path_session = "";
     std::string stop_words = "";
@@ -1500,11 +1485,10 @@ void whisper_print_usage(int argc, char** argv, const whisper_params & params) {
     fprintf(stderr, "  --xtts-url TEXT            [%-7s] xtts server URL\n", params.xtts_url.c_str());
     fprintf(stderr, "  --sleep-before-xtts N      [%-7d] sleep llama inference before xtts, ms\n", params.sleep_before_xtts);
     fprintf(stderr, "  --split-after N            [%-7d] chunk size for xtts, 0=off\n", params.split_after);
-    fprintf(stderr, "  --multi-chars                       switch xtts voice on 'Name:' in reply\n");
     fprintf(stderr, "  --google-url TEXT          [%-7s] google-serper server URL\n", params.google_url.c_str());
     fprintf(stderr, "  --stop-words TEXT          [%-7s] llama stop words separated by ;\n", params.stop_words.c_str());
     fprintf(stderr, "  --prompt-file FNAME                 file with custom prompt (REQUIRED)\n");
-    fprintf(stderr, "  --alt-prompt-file FNAME             file with prompt for Leo\n");
+    fprintf(stderr, "  --gender-hint TEXT                  gender reminder appended to system prompt\n");
     fprintf(stderr, "  --instruct-preset TEXT              instruct preset without .json\n");
     fprintf(stderr, "  --session FNAME                     file to cache model state (KV)\n");
     fprintf(stderr, "  --auto-continue                     enable auto-continue (default: on)\n");
@@ -1649,7 +1633,6 @@ bool whisper_params_parse(int argc, char** argv, whisper_params& params) {
                 params.cache_type_v = argv[++i];
             }
             else if (arg == "--allow-newline") { params.allow_newline = true; }
-            else if (arg == "--multi-chars") { params.multi_chars = true; }
             else if (arg == "--seqrep") { params.seqrep = true; }
             else if (arg == "--xtts-voice") {
                 if (i + 1 >= argc) { std::cerr << "Error: missing value after " << arg << std::endl; return false; }
@@ -1733,10 +1716,6 @@ bool whisper_params_parse(int argc, char** argv, whisper_params& params) {
                     if (!params.prompt.empty() && params.prompt.back() == '\n')
                         params.prompt.pop_back();
                 }
-            }
-            else if (arg == "--alt-prompt-file") {
-                if (i + 1 >= argc) { whisper_print_usage(argc, argv, params); return false; }
-                params.alt_prompt_file = argv[++i];
             }
             else if (arg == "--session") {
                 if (i + 1 >= argc) { std::cerr << "Error: missing value after " << arg << std::endl; return false; }
@@ -1938,45 +1917,6 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
                 pos = base;
             } else { pos = 0; }
         }
-    }
-
-    if (command == "call") {
-        trim(sanitizedInput);
-        if (sanitizedInput.size() >= 2) {
-            bool utf8_rule_applied = false;
-            const size_t len = sanitizedInput.size();
-            auto safeReplace = [&](size_t p, const std::string& from,
-                const std::string& to) -> bool {
-                if (p + from.length() <= len) {
-                    if (sanitizedInput.compare(p, from.length(), from) == 0) {
-                        sanitizedInput.replace(p, from.length(), to);
-                        return true;
-                    }
-                }
-                return false;
-            };
-            utf8_rule_applied = safeReplace(len - 2, "\xD1\x83", "\xD0\xB0") || utf8_rule_applied;
-            utf8_rule_applied = safeReplace(len - 2, "\xD1\x8E", "\xD1\x8F") || utf8_rule_applied;
-            if (utf8_rule_applied) trim(sanitizedInput);
-        }
-        if (sanitizedInput.size() >= 2) {
-            thread_local const std::regex re_male_genitive_ogo_ego(R"((.+)([ое]го)$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_u(R"((.+)у$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_a(R"((.+)а$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_om(R"((.+)ом$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_em(R"((.+)ем$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_yu(R"((.+)ю$)", std::regex_constants::icase);
-            thread_local const std::regex re_male_yem(R"((.+)еем$)", std::regex_constants::icase);
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_genitive_ogo_ego, "$1");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_om, "$1");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_em, "$1й");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_yem, "$1й");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_yu, "$1й");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_u, "$1");
-            sanitizedInput = std::regex_replace(sanitizedInput, re_male_a, "$1");
-        }
-        trim(sanitizedInput);
-        textHeardTrimmed = sanitizedInput;
     }
 
     return textHeardTrimmed.substr(pos);
@@ -5530,23 +5470,16 @@ int run(int argc, char** argv) {
                 params.instruct_preset.c_str());
     }
 
-    // --- 22.16. Текущие значения (изменяются командой call) ---
+    // --- 22.16. Текущие значения ---
+    // Персонаж один: current_* закреплены за значениями по умолчанию.
+    // Команда call_default («верни Эмму») их не меняет — она только
+    // пересобирает KV от базового промпта (вместе с --gender-hint).
     std::string default_bot_name = params.bot_name;
     std::string default_voice = params.xtts_voice;
     std::string default_prompt = prompt_llama;
     std::string current_bot_name = default_bot_name;
     std::string current_voice = default_voice;
     std::string current_prompt = default_prompt;
-
-    // --- 22.17. Альтернативный промпт (Лео) — ЛЕНИВАЯ ЗАГРУЗКА ---
-    // При старте в памяти держим ТОЛЬКО промпт основного бота. Файл Лео
-    // читается при ПЕРВОМ УСПЕШНОМ вызове call_leo (23.13) и кэшируется
-    // в alt_prompt. Не прочитался (лок/антивирус) — попытка повторяется
-    // при каждом следующем вызове, пока alt_prompt пуст.
-    // Вызов Лео возможен только при включённом --multi-chars (детектор
-    // в 23.12), поэтому без флага файл не читается вовсе — в памяти
-    // всегда ровно один промпт/контекст.
-    std::string alt_prompt = "";
 
     // --- 22.18. Подстановка плейсхолдеров в основной промпт ---
     // Плейсхолдеры — только имена и служебные символы. Семантику
@@ -6786,21 +6719,6 @@ int run(int argc, char** argv) {
                 }
             }
             if (has_call_word) {
-                static const std::vector<std::string> leo_words = {
-                    "лео", "лёва", "леона", "leo", "leva"
-                };
-                bool is_leo = false;
-                for (const auto& w : leo_words) {
-                    if (contains_word(text_heard_trimmed, w)) {
-                        is_leo = true;
-                        break;
-                    }
-                }
-                // WHY: Лео существует только при включённом --multi-chars.
-                // Без флага «позови Лео» — обычная реплика для Эммы.
-                if (is_leo && params.multi_chars) {
-                    user_command = "call_leo";
-                } else {
                  std::string bot_name_lower = LowerCase(default_bot_name);
                  std::string bot_name_accusative = bot_name_lower;
                  if (!bot_name_lower.empty()) {
@@ -6843,7 +6761,6 @@ int run(int argc, char** argv) {
                     if (name_found) {
                         user_command = "call_default";
                     }
-                }
             }
         }
 
@@ -6996,201 +6913,15 @@ int run(int argc, char** argv) {
             user_command.clear();
         }
 
-        // ---- call_leo ----
-        if (user_command == "call_leo" && (is_high_priority || new_command_allowed)) {
-            g_command_in_progress.store(true);
-
-            // ЛЕНИВАЯ ЗАГРУЗКА промпта Лео: файл читается при ПЕРВОМ
-            // УСПЕШНОМ вызове, а не при старте. Пока alt_prompt пуст —
-            // попытка чтения повторяется при каждом вызове: файл мог быть
-            // временно недоступен и не должен «навсегда» отключать Лео.
-            if (alt_prompt.empty()) {
-                if (!params.alt_prompt_file.empty()) {
-                    std::ifstream file(params.alt_prompt_file);
-                    if (file.is_open()) {
-                        std::copy(std::istreambuf_iterator<char>(file),
-                                  std::istreambuf_iterator<char>(),
-                                  std::back_inserter(alt_prompt));
-                        alt_prompt = string_replace_all(alt_prompt, "{0}", params.person);
-                        alt_prompt = string_replace_all(alt_prompt, "{1}", LEO_NAME);
-                        alt_prompt = string_replace_all(alt_prompt, "{4}", chat_symb);
-                        if (params.verbose) {
-                            fprintf(stderr, "[Prompts] Промпт Лео загружен (по вызову)\n");
-                        }
-                    }
-                    else {
-                        fprintf(stderr, "Warning: alt-prompt-file '%s' not found\n",
-                                params.alt_prompt_file.c_str());
-                    }
-                }
-            }
-            // Защита: без промпта Лео переключение отменяется, контекст
-            // Эммы не трогается. Раньше пустой alt_prompt стирал личность.
-            if (alt_prompt.empty()) {
-                fprintf(stderr, "[call_leo] Промпт Лео недоступен, остаёмся в Эмме\n");
-                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
-                enqueue_tts(make_tts_req("Лео сейчас недоступен"));
-                audio.clear();
-                g_bot_state.store(BotState::IDLE);
-                g_interrupt_reason.store(InterruptReason::NONE);
-                g_interrupt_processed.store(false);
-                g_command_in_progress.store(false);
-                print_user_prompt(params.person);
-                continue;
-            }
-
-            clear_pending_and_snapshot();
-
-            // WHY: сохраняем предыдущее имя для корректного обновления
-            // антипромптов. Без этого старое имя бота остаётся в векторе,
-            // а новое не добавляется — детектор не ловит "Лео: ".
-            std::string prev_bot_name = current_bot_name;
-            current_bot_name = LEO_NAME;
-            // Голос один на всё приложение: Лео говорит голосом Эммы.
-            // Переключение current_voice = LEO_VOICE убрано.
-            current_prompt = alt_prompt;
-            g_sanitize_bot = LEO_NAME;
-            // Обновляем антипромпты имени бота: удаляем старое в ОБОИХ
-            // вариантах (": " и голое ":"), добавляем новое в обоих.
-            // WHY: симметрия с 22.30 (проверка взаимосвязей). Если
-            // оставить старый голый вариант, после «верни Эмму» в
-            // векторе остался бы мёртвый "Лео:", а голое "Эмма:"
-            // после переключений дублировалось бы.
-            antiprompts.erase(
-                std::remove(antiprompts.begin(), antiprompts.end(),
-                            prev_bot_name + chat_symb),
-                antiprompts.end());
-            antiprompts.erase(
-                std::remove(antiprompts.begin(), antiprompts.end(),
-                            prev_bot_name + ":"),
-                antiprompts.end());
-            antiprompts.push_back(current_bot_name + chat_symb);
-            if (std::find(antiprompts.begin(), antiprompts.end(),
-                          current_bot_name + ":") == antiprompts.end()) {
-                antiprompts.push_back(current_bot_name + ":");
-            }
-            {
-                std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
-
-                if (params.language == "auto") {
-                    g_whisper_prompt.clear();
-                } else {
-                    std::string tmpl = (params.language == "en")
-                        ? k_whisper_prompt_en
-                        : k_whisper_prompt_ru;
-
-                    g_whisper_prompt = string_replace_all(tmpl, "{0}", params.person);
-                    g_whisper_prompt = string_replace_all(
-                        g_whisper_prompt, "{1}", current_bot_name);
-                }
-            }
-            if (params.verbose) {
-                std::string wp;
-                {
-                    std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
-                    wp = g_whisper_prompt;
-                }
-                fprintf(stderr, "[Whisper] Prompt обновлён: '%s'\n", wp.c_str());
-            }
-            show_user_replica(text_heard, "call leo", user_input_from_keyboard);
-
-            g_reset_in_progress.store(true);
-            bool rebuild_ok = rebuild_kv_from_current_prompt();
-            g_reset_in_progress.store(false);
-            g_reset_cv.notify_all();
-
-            if (!rebuild_ok) {
-                fprintf(stderr, "[call_default] ERROR: KV rebuild failed\n");
-                g_command_in_progress.store(false);
-                print_user_prompt(params.person);
-                continue;
-            }
-
-            // Выгрузка промпта Лео (требование Т2): после возврата к Эмме
-            // строка его промпта не остаётся в памяти. KV уже пересобран
-            // rebuild_kv_from_current_prompt выше; следующий call_leo
-            // перечитает файл заново (alt_prompt_loaded = false).
-            alt_prompt.clear();
-            alt_prompt_loaded = false;
-
-            // C4: очищаем g_last_tts_text перед enqueue.
-            { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
-            enqueue_tts(make_tts_req("Я Лео, слушаю"));
-            update_console_title(current_bot_name, "Listening");
-            fflush(stdout);
-            new_command_allowed = 0;
-            last_command_time = std::chrono::steady_clock::now();
-            audio.clear();
-            g_bot_state.store(BotState::IDLE);
-            g_interrupt_reason.store(InterruptReason::NONE);
-            g_interrupt_processed.store(false);
-            g_command_in_progress.store(false);
-            print_user_prompt(params.person);
-            continue;
-        }
-
         // ---- call_default ----
+        // «Верни Эмму» / «позови Эмму»: пересборка контекста от базовой
+        // персоны. Персонаж один, имена и антипромпты неизменны — команда
+        // работает как «якорь»: сбрасывает эпоху хода и собирает KV заново
+        // из default_prompt (системный блок + --gender-hint).
         if (user_command == "call_default" && (is_high_priority || new_command_allowed)) {
             g_command_in_progress.store(true);
             clear_pending_and_snapshot();
 
-            // Выгрузка промпта Лео (требование Т2): после возврата к Эмме
-            // строка его промпта не остаётся в памяти. KV уже пересобирает
-            // rebuild_kv_from_current_prompt ниже; следующий call_leo
-            // перечитает файл заново (alt_prompt_loaded = false).
-            // alt_prompt / alt_prompt_loaded объявлены на уровне файла (3.30):
-            // блок выгрузки после возврата к Эмме лежит в другой области
-            // видимости. Локальных объявлений здесь больше нет — дубль
-            // затенял бы глобальные переменные и распадал состояние.
-
-            // WHY: аналогично call_leo — обновляем антипромпт имени бота.
-            std::string prev_bot_name = current_bot_name;
-            current_bot_name = default_bot_name;
-            current_voice = default_voice;
-            current_prompt = default_prompt;
-            g_sanitize_bot = default_bot_name;
-            // Обновляем антипромпты имени бота: удаляем старое в ОБОИХ
-            // вариантах (": " и голое ":"), добавляем новое в обоих.
-            // WHY: симметрия с call_leo и 22.30. Без удаления голого варианта
-            // после цепочки call_leo -> call_default в векторе оставался
-            // мёртвый "Лео:" (ложная остановка ответа Эммы), а голое "Эмма:"
-            // отсутствовало — вариант ролевого сбоя "Эмма:\n" не ловился рано.
-            antiprompts.erase(
-                std::remove(antiprompts.begin(), antiprompts.end(),
-                            prev_bot_name + chat_symb),
-                antiprompts.end());
-            antiprompts.erase(
-                std::remove(antiprompts.begin(), antiprompts.end(),
-                            prev_bot_name + ":"),
-                antiprompts.end());
-            antiprompts.push_back(current_bot_name + chat_symb);
-            if (std::find(antiprompts.begin(), antiprompts.end(),
-                        current_bot_name + ":") == antiprompts.end()) {
-                antiprompts.push_back(current_bot_name + ":");
-            }
-            {
-                std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
-
-                if (params.language == "auto") {
-                    g_whisper_prompt.clear();
-                } else {
-                    std::string tmpl = (params.language == "en")
-                        ? k_whisper_prompt_en
-                        : k_whisper_prompt_ru;
-
-                    g_whisper_prompt = string_replace_all(tmpl, "{0}", params.person);
-                    g_whisper_prompt = string_replace_all(
-                        g_whisper_prompt, "{1}", current_bot_name);
-                }
-            }
-            if (params.verbose) {
-                std::string wp;
-                {
-                    std::lock_guard<std::mutex> lock(g_whisper_prompt_mutex);
-                    wp = g_whisper_prompt;
-                }
-                fprintf(stderr, "[Whisper] Prompt обновлён: '%s'\n", wp.c_str());
-            }
             std::string status = "call " + LowerCase(current_bot_name);
             show_user_replica(text_heard, status, user_input_from_keyboard);
 
@@ -8224,6 +7955,14 @@ int run(int argc, char** argv) {
                             // к удалённой части. Очищаем, чтобы не озвучить
                             // фрагмент с «дырявым» контекстом.
                             tts_smart_buffer.clear();
+                            // WHY: синхронизация буферов хода — как в ветках
+                            // iSWA/fallback выше. Окно стоп-строк и окна
+                            // seqrep/loop хранят текст «до сдвига»: после
+                            // удаления середины он больше не непрерывен в KV,
+                            // и оставшиеся окна дают ложные срабатывания.
+                            token_accumulator.clear();
+                            last_output_buffer.clear();
+                            last_output_needle.clear();
                             kv_updated = true;
                             if (params.verbose) {
                                 fprintf(stderr, "\n[KShift] Удал. %d ток, ост: %zu "
@@ -8596,12 +8335,12 @@ int run(int argc, char** argv) {
                         }
                     }
 
-                    // --- 23.16.8.5. (Мультиперсонажность — отключена) ---
-                    // Голос один на всё приложение (XTTS, Эмма). Прежняя
-                    // логика переключала голос на «Имя:» из ответа — при
-                    // отсутствующем голосе XTTS уходил в fallback. Флаг
-                    // --multi-chars теперь управляет ТОЛЬКО доступностью
-                    // Лео (детектор 23.12 / call_leo 23.13).
+                    // --- 23.16.8.5. Видимый токен ---
+                    // Голос один на всё приложение (XTTS). Персонаж один:
+                    // «Имя:» в ответе ничего не переключает — реплики за
+                    // пользователя останавливают антипромпты (22.30 /
+                    // 23.16.8.7), а дубль имени бота в начале ответа режет
+                    // дедупликация префикса (23.16.8.6).
                     std::string visible_token = out_token_str;
 
                     // --- 23.16.8.6. Консоль ---
