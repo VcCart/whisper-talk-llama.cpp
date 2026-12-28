@@ -37,7 +37,9 @@
 // Прочие инварианты:
 //   • TtsRequest = один HTTP-запрос. Разбиение на чанки — в 23.16.8.8.
 //   • Прерывание ставит g_interrupt_reason и НЕ трогает TTS-очередь.
-//     Чистка очереди и семафора — только в 23.16.1 (единая точка).
+//     Чистка очереди при ПРЕРЫВАНИИ — только в 23.16.1 (единая точка);
+//     команды «стоп»/regenerate/reset и пост-ходовая страховка (23.17)
+//     чистят очередь явно своими точками (6535/6968/7199/9247).
 //   • «Стоп» — отдельный случай: g_tts_muted + ожидание g_tts_busy.
 //   • strip_dialog_prefixes вызывается ТОЛЬКО в send_tts_single_chunk
 //     (17.3), после clean_text_for_tts. В enqueue_tts_chunk (23.16.8.8)
@@ -143,7 +145,7 @@
 #define C_STATUS_TTS    "\033[90m"
 #define C_STATUS_CMD    "\033[36m"
 #define C_STATUS_STOP   "\033[31m"
-#define C_STATUS_SPEECH "\033[33m"
+#define C_STATUS_SPEECH "\033[33m"  // (не используется; оставлен под будущие статусы речи)
 
 #define C_TTS     C_STATUS_TTS
 #define C_CMD     C_STATUS_CMD
@@ -284,6 +286,17 @@ static bool g_need_blank_before_next = false;
 // --- 3.22. Флаг «приглашение пользователя уже напечатано» ---
 static bool g_initial_prompt_printed = false;
 
+// --- 3.22.1. Строка консоли (Windows), где стоит последнее приглашение ---
+// Ряд (row), на котором напечатано стоящее приглашение «Друг: ». Нужен,
+// чтобы дописать статус ([google], [regen], [repeat]…) РОВНО В КОНЕЦ
+// реплики пользователя при клавиатурном вводе. readline после Enter может
+// как перевести курсор на следующую строку (обычное эхо), так и оставить
+// его в конце строки приглашения. Сохранённый ряд даёт точку
+// присоединения статуса в ОБОИХ случаях — на новую строку статус
+// никогда не попадает. POSIX не используется (там ANSI-переход вверх).
+// Ставится ТОЛЬКО в print_user_prompt сразу после печати приглашения.
+static int g_user_prompt_row = -1;
+
 // --- 3.23. Состояние генерации для auto-continue ---
 // double — чтобы при uptime > ~4.6 ч не терять миллисекунды.
 int g_saved_n_past = 0;
@@ -296,7 +309,7 @@ std::atomic<bool> g_pending_continue_request{ false };
 // --- 3.23.1. Флаг «следующий ход — regen» ---
 // При regen откатываем embd_inp до user turn и восстанавливаем text_heard,
 // но чтобы получить ДРУГОЙ ответ, первый токен берём из smpl_regen
-// (temp = params.temp + 0.5f). Флаг сбрасывается в 23.17.8.2 после
+// (temp = params.temp + 0.5f). Флаг сбрасывается в 23.16.8.2 после
 // первого токена.
 std::atomic<bool> g_regen_pending{ false };
 
@@ -335,8 +348,9 @@ struct TtsRequest {
     std::string stop_seq;
     std::string bot_sfx;
     std::string user_sfx;
-    std::string bot_pfx;
-    std::string user_pfx;
+    // WHY: поля bot_pfx/user_pfx удалены — их не читал никто
+    // (send_tts_single_chunk принимал их как безымянные &&-параметры).
+    // Префиксы ходов живут только в KV (антипромпты 22.30).
     std::string chat_symb;
     std::string person;
     std::string bot;
@@ -1228,7 +1242,7 @@ static int vad_simple_int(std::vector<float> & pcmf32,
     }
 
     if (vad_start_thold && energy_last > vad_start_thold) {
-        if (verbose) printf("[speech started!]: energy_last > %f\n", vad_start_thold);
+        if (verbose) fprintf(stderr, "[speech started!]: energy_last > %f\n", vad_start_thold);
         return 1;
     }
 
@@ -1236,7 +1250,7 @@ static int vad_simple_int(std::vector<float> & pcmf32,
         return 0;
     }
 
-    if (verbose) printf("[speech end]: energy_last < %f\n", vad_thold * energy_all);
+    if (verbose) fprintf(stderr, "[speech end]: energy_last < %f\n", vad_thold * energy_all);
     return 2;
 }
 
@@ -1297,7 +1311,7 @@ static void whisper_log_filtered(ggml_log_level level, const char* text, void* u
 // Минимальный нейтральный ассистент. Никакого пола, характера, ролей.
 // Правило про дату/время согласовано с prompt_talk_emma.txt.
 static const std::string k_fallback_persona_ru =
-    "{0} разговаривает с {1}. {1} отвечает кратко и по существу, "
+    "{0} разговаривает с {1}. {1} отвечает по существу, "
     "без списков, без скобок и без служебных меток. "
     "Если вопрос касается времени или даты, используй системную справку, "
     "переданную вместе с репликой, не угадывай.";
@@ -1487,7 +1501,7 @@ void whisper_print_usage(int argc, char** argv, const whisper_params & params) {
     fprintf(stderr, "  --split-after N            [%-7d] chunk size for xtts, 0=off\n", params.split_after);
     fprintf(stderr, "  --google-url TEXT          [%-7s] google-serper server URL\n", params.google_url.c_str());
     fprintf(stderr, "  --stop-words TEXT          [%-7s] llama stop words separated by ;\n", params.stop_words.c_str());
-    fprintf(stderr, "  --prompt-file FNAME                 file with custom prompt (REQUIRED)\n");
+    fprintf(stderr, "  --prompt-file FNAME                 file with custom prompt (optional, built-in fallback)\n");
     fprintf(stderr, "  --gender-hint TEXT                  gender reminder appended to system prompt\n");
     fprintf(stderr, "  --instruct-preset TEXT              instruct preset without .json\n");
     fprintf(stderr, "  --session FNAME                     file to cache model state (KV)\n");
@@ -1739,6 +1753,20 @@ bool whisper_params_parse(int argc, char** argv, whisper_params& params) {
     if (!params.google_url.empty() && params.google_url.back() != '/') {
         params.google_url += '/';
     }
+    // WHY: явные значения из BAT не клампятся в 22.2 (там только
+    // auto-режим). Отрицательный temp/top_k или нулевой batch_size —
+    // прямой путь в сэмплер/декодер. vad-пороги намеренно не трогаем:
+    // их шкалы разные, неверный кламп опаснее отсутствия.
+    if (params.temp < 0.0f) params.temp = 0.0f;
+    if (params.top_k < 1) params.top_k = 40;
+    if (params.min_tokens < 0) params.min_tokens = 0;
+    if (params.batch_size < 1) params.batch_size = 64;
+    if (params.n_predict < 1) params.n_predict = 512;
+    if (params.split_after < 0) params.split_after = 0;
+    if (params.sleep_before_xtts < 0) params.sleep_before_xtts = 0;
+    if (params.continue_max_ms < 0) params.continue_max_ms = 10000;
+    if (params.interrupt_ms < 0) params.interrupt_ms = DEFAULT_INTERRUPT_MS;
+    if (params.vad_last_ms < 0.0f) params.vad_last_ms = 800.0f;
     return true;
 }
 
@@ -1774,19 +1802,34 @@ static bool is_stop_command(const std::string& text_lower) {
     if (clean == "стоп" || clean == "stop" || clean == "хватит" ||
         clean == "тихо" || clean == "стой" || clean == "остановись" ||
         clean == "прекрати" || clean == "замолчи") return true;
-    // WHY: префикс команды обязан отделяться границей слова. Голый
-    // find(...) == 0 ловил "стопка книг" / "stopper" — обычная реплика
-    // пользователя глушила TTS, стирала эпоху хода и терялась как команда.
-    // После чистки пунктуации граница слова — это пробел/таб или конец.
-    auto prefix_with_boundary = [&](const std::string& w) -> bool {
-        if (clean.size() < w.size() || clean.compare(0, w.size(), w) != 0) {
-            return false;
+    // WHY: чистим то, что Whisper вставляет вокруг «стоп»: дефис
+    // («стоп-стоп»), кавычки, NBSP и тире. Раньше это ломало точное
+    // сравнение и префиксное правило.
+    clean = string_replace_all(clean, "-", " ");
+    clean = string_replace_all(clean, "\"", " ");
+    clean = string_replace_all(clean, "\xC2\xA0", " ");      // NBSP
+    clean = string_replace_all(clean, "\xE2\x80\x94", " "); // —
+    clean = string_replace_all(clean, "\xE2\x80\x93", " "); // –
+    trim(clean);
+    if (clean.empty()) return false;
+    // WHY: префиксная проверка ловила «стоп» только в НАЧАЛЕ фразы:
+    // «Эмма, стоп» / «ну стоп» не распознавались, TTS не глушился.
+    // Ищем «стоп»/«stop» отдельным словом в любом месте короткой фразы
+    // (лимиты ≤4 слов / ≤32 символа выше). Границы слова UTF-8 не дают
+    // сработать «стопка книг» / «stopper».
+    const char* stop_words_local[] = { "стоп", "stop" };
+    for (const char* w : stop_words_local) {
+        const size_t wlen = std::strlen(w);
+        size_t p = 0;
+        while ((p = clean.find(w, p)) != std::string::npos) {
+            const size_t end_p = p + wlen;
+            bool left_ok = is_utf8_word_boundary(clean, p);
+            bool right_ok = (end_p == clean.size() ||
+                             clean[end_p] == ' ' || clean[end_p] == '\t');
+            if (left_ok && right_ok) return true;
+            p = end_p;
         }
-        if (clean.size() == w.size()) return true;
-        unsigned char next = static_cast<unsigned char>(clean[w.size()]);
-        return next == ' ' || next == '\t';
-    };
-    if (prefix_with_boundary("стоп") || prefix_with_boundary("stop")) return true;
+    }
     return false;
 }
 
@@ -1825,7 +1868,6 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
     textHeardTrimmed = StripPunctuationMarks(textHeardTrimmed);
     std::string sanitizedInput = textHeardTrimmed;
     size_t pos = 0;
-    bool startsWithPrefix = false;
 
     static const std::unordered_set<std::string> please_needles = {
         "can you hear me", "Can you hear me", "Are you here", "are you here",
@@ -1854,6 +1896,12 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
                 "погугли", "загугли", "нагугли", "гугли", "гугл",
                 "угли", "угле", "гугле", "поищи", "поиск", "найди",
                 "по гугли", "по гугле", "по угли",
+                // Длинные фразы поверх коротких «поищи/найди»: сортировка
+                // по длине ниже сама поставит их первыми, и из «поищи в
+                // интернете новости» вырежется вся фраза, а не только
+                // «поищи» (запрос без мусора «в интернете»).
+                "поищи в интернете", "найди в интернете",
+                "поищи в сети", "найди в сети", "поиск в интернете",
                 "google", "search", "find"
             };
             // Длинные первыми: «по гугле» проверяется раньше «гугле»,
@@ -1899,7 +1947,7 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
         // Триггер не найден — дальше сработает старый fallback find(command).
     }
 
-    if (!startsWithPrefix) {
+    {
         size_t found = sanitizedInput.find(command);
         if (found != std::string::npos) {
             size_t base = found + command.size();
@@ -1908,18 +1956,63 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
                  sanitizedInput[base] == ':')) { ++base; }
             pos = base;
         } else {
-            size_t foundCall = sanitizedInput.find("Call");
-            if (foundCall != std::string::npos) {
-                size_t base = foundCall + 4;
-                while (base < sanitizedInput.size() &&
-                    (std::isspace(static_cast<unsigned char>(sanitizedInput[base])) ||
-                     sanitizedInput[base] == ':')) { ++base; }
-                pos = base;
-            } else { pos = 0; }
+            // WHY: ветка find("Call") удалена — остаток старого call-режима:
+            // вход всегда в нижнем регистре (23.11), вызов только с
+            // command="google" — ветка была недостижима.
+            pos = 0;
         }
     }
 
-    return textHeardTrimmed.substr(pos);
+    // WHY: pos вычислен по sanitizedInput (после вырезания please-needles
+    // длина изменилась); substr от исходной строки давал мусорный запрос
+    // («пожалуйста погугли X» → хвост «льста погугли X»).
+    return sanitizedInput.substr(pos);
+}
+
+
+// --- 11.4.0. Запрос, для которого цифры обязательны ---
+// Курсы валют, крипта, погода, время: ответ сервера БЕЗ цифр и числительных
+// — всегда мусор (заглушка или HTML-текст без тегов), бракуем целиком. Для всех
+// остальных запросов («кто такой Пушкин», «что за фильм») цифры не
+// обязательны: валидный текст без цифр браковать нельзя. Раньше
+// глобальный цифровой фильтр в 11.4 убивал такой ответ, и Эмма говорила
+// «получить не удалось», хотя сервер вернул данные. make_search_digest
+// сам запрос не видит — признак «числового» запроса передаёт 23.13.
+static bool search_query_wants_numbers(const std::string& query) {
+    std::string ql = LowerCase(query);
+    static const char* num_hints[] = {
+        "курс", "доллар", "евро", "рубл", "юан", "тенге", "гривн",
+        "биткоин", "bitcoin", "btc", "eth", "эфириум", "крипто",
+        "погод", "температур", "сколько", "цена", "стоимост",
+        "процент", "инфляц", "нефт", "золот"
+    };
+    for (const char* h : num_hints) {
+        if (ql.find(h) != std::string::npos) return true;
+    }
+    return false;
+}
+
+
+// --- 11.4.0.1. Есть ли числовые данные в ответе (цифры ИЛИ числительные) ---
+// Сервер мог вернуть числа СЛОВАМИ («плюс тринадцать градусов») — старый
+// Open-Meteo-путь погоды переводил числа в слова для TTS. Проверка
+// требовала только ЦИФРЫ: валидный ответ браковался целиком, и Эмма
+// говорила «получить не удалось» — цифры «иногда пропадали» из ответа.
+// Теперь словесные числительные и единицы тоже считаются данными.
+static bool text_has_numeric_data(const std::string& s) {
+    if (s.find_first_of("0123456789") != std::string::npos) return true;
+    static const char* num_words[] = {
+        "минус", "плюс", "градус", "процент", "миллиметр",
+        "ноль", "один", "два", "три", "четыре", "пять",
+        "шесть", "семь", "восемь", "девять", "десять",
+        "двадцать", "тридцать", "сорок", "пятьдесят",
+        "шестьдесят", "семьдесят", "восемьдесят", "девяносто", "сто"
+    };
+    std::string sl = LowerCase(s);
+    for (const char* w : num_words) {
+        if (sl.find(w) != std::string::npos) return true;
+    }
+    return false;
 }
 
 
@@ -1933,7 +2026,8 @@ std::string ParseCommandAndGetKeyword(std::string textHeardTrimmed,
 //   • переводы строк → "; " (новости приходят списком);
 //   • схлопывание лишних пробелов, обрезка по границе слова с защитой
 //     UTF-8 (старый substr(0,500) мог резать кириллицу посреди буквы).
-static std::string make_search_digest(const std::string& raw) {
+static std::string make_search_digest(const std::string& raw,
+                                      bool query_is_numeric) {
     std::string s = raw;
     trim(s);
     if (s.empty()) return "";
@@ -1953,17 +2047,21 @@ static std::string make_search_digest(const std::string& raw) {
         }
     }
 
-    // Мусорный формат: HTML-страница ошибки или текст без единой цифры.
-    // Курсы валют/крипты всегда содержат цифры; HTML означает, что вернулась
-    // страница ошибки, а не данные. В обоих случаях — честный отказ,
-    // а не пересказ мусора моделью.
+    // Мусорный формат: HTML-страница ошибки. HTML означает, что вернулась
+    // страница ошибки, а не данные — честный отказ, а не пересказ мусора
+    // моделью.
     if (s.find("<html") != std::string::npos ||
         s.find("<HTML") != std::string::npos ||
         s.find("<!DOCTYPE") != std::string::npos ||
         s.find("<body") != std::string::npos) {
         return "";
     }
-    if (s.find_first_of("0123456789") == std::string::npos) {
+    // Цифровой фильтр — ТОЛЬКО для «числовых» запросов (курсы, погода,
+    // время): там ответ без цифр всегда мусор. Для остальных запросов
+    // ответ без цифр валиден; глобальный фильтр убивал его целиком, и
+    // Эмма говорила «получить не удалось», хотя сервер вернул данные —
+    // программа лгала модели о результате поиска.
+    if (query_is_numeric && !text_has_numeric_data(s)) {
         return "";
     }
 
@@ -1971,6 +2069,24 @@ static std::string make_search_digest(const std::string& raw) {
     s = string_replace_all(s, "\r\n", "; ");
     s = string_replace_all(s, "\n", "; ");
     s = string_replace_all(s, "\r", "; ");
+
+    // URL вырезаем: ассистент голосовой, ссылки вслух не произносятся,
+    // а в контексте они только съедают токены (websearch/wikipedia
+    // возвращают по ссылке на каждый результат).
+    try {
+        static const std::regex re_url(R"( ?(https?://|www\.)\S+)",
+                                       std::regex::ECMAScript);
+        s = std::regex_replace(s, re_url, "");
+    } catch (const std::regex_error&) {
+        // regex недоступен — оставляем ссылки, это только оптимизация.
+    }
+    // Схлопываем "; ;" (список новостей даёт пустые строки:
+    // «Главные новости:; ; • ...») и « ;» (хвост после вырезанного URL).
+    while (s.find("; ;") != std::string::npos ||
+           s.find(" ;") != std::string::npos) {
+        s = string_replace_all(s, "; ;", "; ");
+        s = string_replace_all(s, " ;", ";");
+    }
 
     // Схлопываем повторяющиеся пробелы.
     std::string out;
@@ -1999,8 +2115,11 @@ static std::string make_search_digest(const std::string& raw) {
     trim(out);
     if (out.empty()) return "";
 
-    // Ограничение длины: контексту можно чуть больше, чем TTS (800 знаков).
-    const size_t MAX_SEARCH_CHARS = 800;
+    // Ограничение длины: дайджест уходит ТОЛЬКО в контекст LLM (в TTS он
+    // не попадает), окно 8096 токенов — 1600 знаков это ~600-800 токенов.
+    // Раньше 800 знаков: в дайджест новостей влезало 5-6 заголовков и
+    // пересказ был бедным. Теперь помещается 10-12 сюжетов с описаниями.
+    const size_t MAX_SEARCH_CHARS = 1600;
     if (out.length() > MAX_SEARCH_CHARS) {
         size_t cut = out.find_last_of(' ', MAX_SEARCH_CHARS);
         if (cut == std::string::npos || cut < MAX_SEARCH_CHARS / 2) {
@@ -2013,8 +2132,21 @@ static std::string make_search_digest(const std::string& raw) {
         }
         out = out.substr(0, cut);
         trim(out);
+        // Честная неполнота: обрезанный список помечаем многоточием.
+        // Раньше хвост пропадал молча — Эмма выдавала урезанный список
+        // за полный («вот новости»), хотя последнего пункта не было.
+        out += " …";
     }
     return out;
+}
+
+
+// --- 11.4.1. Дайджест новостей? ---
+// Сервер помечает новости префиксом «Главные новости». Для таких
+// дайджестов 23.15 даёт модели ДРУГУЮ инструкцию: живой пересказ своими
+// словами, а не дословное зачитывание списка (см. 23.15).
+static bool digest_is_news(const std::string& digest) {
+    return digest.rfind("Главные новости", 0) == 0;
 }
 
 
@@ -2080,6 +2212,10 @@ std::string send_curl(std::string url) {
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        // WHY: без NOSIGNAL curl при резолве использует сигналы (SIGALRM)
+        // — в многопоточном процессе (TTS-воркер живёт параллельно) это
+        // гонка и возможный крах. Требование libcurl для multi-thread.
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         res = curl_easy_perform(curl);
 
         long http_code = 0;
@@ -2532,6 +2668,22 @@ static bool is_hallucination(const std::string& text) {
     };
 
     if (exact_matches_lower.count(text_lower)) return true;
+    // WHY: «thank you.», «see you next time!», «the end...» — хвостовая
+    // пунктуация ломала точное сравнение, мусор доходил до LLaMA.
+    {
+        std::string clean_ap = text_lower;
+        while (!clean_ap.empty() &&
+               (clean_ap.back() == '.' || clean_ap.back() == '!' ||
+                clean_ap.back() == '?' || clean_ap.back() == ',' ||
+                clean_ap.back() == ';' || clean_ap.back() == ':' ||
+                clean_ap.back() == '"' || clean_ap.back() == '\'')) {
+            clean_ap.pop_back();
+        }
+        trim(clean_ap);
+        if (!clean_ap.empty() && exact_matches_lower.count(clean_ap)) {
+            return true;
+        }
+    }
 
     static const std::vector<std::string> substrings = {
         "Редактор субтитров", "Спасибо за внимание",
@@ -2566,6 +2718,25 @@ static bool is_hallucination(const std::string& text) {
             break;
         }
     }
+    // WHY: субтитровые «залпы» («Субтитры добавил DimaTorzok. Спасибо
+    // за просмотр, ставьте лайки и подписывайтесь!») длиннее 40 символов
+    // и раньше не ловились НИ ОДНИМ маркером — именно они доезжали до
+    // LLaMA. Маркеры высокой точности ищем при ЛЮБОЙ длине; «слабые»
+    // слова («субтитры», «интро», «заставка») — как раньше, только
+    // <= 40, чтобы не рубить легитимное «смотрел фильм с субтитрами».
+    static const std::vector<std::string> markers_any_len_lower = {
+        "спасибо за просмотр", "спасибо за внимание",
+        "thanks for watching", "thank you for watching",
+        "translated by", "продолжение следует", "до новых встреч",
+        "подписывайтесь на канал", "не забудьте подписаться",
+        "смотрите также", "ставьте лайки", "like and subscribe",
+        "dimatorzok", "amara.org", "subtitles by"
+    };
+    if (!looks_like_command) {
+        for (const auto& sub : markers_any_len_lower) {
+            if (text_lower.find(sub) != std::string::npos) return true;
+        }
+    }
     if (!looks_like_command && utf8_length(text) <= 40) {
         for (const auto& sub : substrings_lower) {
             if (text_lower.find(sub) != std::string::npos) return true;
@@ -2589,6 +2760,11 @@ static bool is_hallucination(const std::string& text) {
                     pos += len;
                 }
                 if (count >= 4) return true;
+                // WHY: цикловые галлюцинации повторяют ДЛИННУЮ фразу 2-3
+                // раза («...поздравляем вас с праздником!» ×2) — раньше
+                // порог 4 ловил только однословные циклы. Паттерн >= 8
+                // символов (не междометие) при 2 повторах — мусор.
+                if (len >= 8 && count >= 2) return true;
             }
         }
     }
@@ -2609,7 +2785,10 @@ static bool is_hallucination(const std::string& text) {
                 total_words++;
             }
         }
-        if (total_words >= 3) {
+        // WHY: «да, да»/«ага, ага» (2 слова, 100% доминанта) — легитимные
+        // эмфатические подтверждения, а не цикловая галлюцинация.
+        // Циклы Whisper почти всегда дают >= 4 повторов слова.
+        if (total_words >= 4) {
             for (const auto& [w, c] : word_counts) {
                 if (c >= total_words * 0.5) return true;
             }
@@ -3184,6 +3363,14 @@ static std::string clean_text_for_tts(const std::string& text) {
             stripped.pop_back();
         }
         trim_spaces_only(stripped);
+        // WHY: строка, опустевшая после срезки хвостовых знаков ('-',
+        // '+', ')', '.'), — не речь. Решение раньше принималось по копии
+        // 'stripped', но не применялось: одиночный '-' проходил весь
+        // пайплайн (ни один этап не удаляет ASCII-дефис) и уходил в
+        // HTTP-JSON XTTS. «42», «Я» не задеты — они не опустевают.
+        if (stripped.empty()) {
+            return "";
+        }
         // Дропаем только настоящие артефакты (пустая строка, одиночный
         // знак, многоточие). Односимвольные и короткие числовые ответы
         // («42», «Я») — легитимные, их НЕ дропаем.
@@ -3207,6 +3394,20 @@ static std::string clean_text_for_tts(const std::string& text) {
     }
 
     try {
+        // WHY: спецтокены <|...|> вырезаем ПЕРВЫМИ. Ниже re_md_noise
+        // удаляет '>' без '<': после него пары <|...|> уже не находятся,
+        // и остаток вида "< eot_id" уезжал в XTTS (модель «читала»
+        // спецразметку вслух). Повторное удаление в 17.4 (4232) становится
+        // безвредным no-op.
+        try {
+            static const std::regex re_special_tts(
+                R"(<\|[^|]*\|>)", std::regex::ECMAScript);
+            result = std::regex_replace(result, re_special_tts, "");
+        } catch (const std::regex_error&) {
+            result = string_replace_all(result, "<|", " ");
+            result = string_replace_all(result, "|>", " ");
+        }
+
         // WHY: содержимое круглых скобок НЕ удаляем. Сервер XTTS
         // (_prepare_text_for_synthesis, шаг 5) заменяет '(' ')' на ', ' —
         // содержимое СОХРАНЯЕТСЯ. Если клиент тоже начнёт резать — смысл
@@ -3301,7 +3502,9 @@ static std::string clean_text_for_tts(const std::string& text) {
         // snake_case и часть URL. clean_text_for_tts вызывается РАНЬШЕ
         // send_tts_single_chunk, поэтому '_' в "my_page" исчезал ДО
         // обработки URL, и ссылка рвалась на два куска.
-        static const std::regex re_md_noise(R"([#*~`>])", std::regex::ECMAScript);
+        // WHY: добавлен '<'. Раньше '>' удалялся без '<': битая пара
+        // спецтокена превращалась в "< eot_id" и уходила в XTTS.
+        static const std::regex re_md_noise(R"([#*~`><])", std::regex::ECMAScript);
         static const std::regex re_spaces_tabs(R"([ \t]+)", std::regex::ECMAScript);
 
         // WHY: пауза после ЦЕЛОГО схлопнутого блока. Когда модель
@@ -3743,8 +3946,6 @@ static void send_tts_single_chunk(
     const std::string& stop_sequence,
     const std::string& bot_suffix,
     const std::string& user_suffix,
-    const std::string& /*bot_prefix*/,
-    const std::string& /*user_prefix*/,
     const std::string& chat_symb,
     const std::string& person_name,
     const std::string& bot_name)
@@ -3898,7 +4099,20 @@ static void send_tts_single_chunk(
                 (cp >= 0x1F000 && cp <= 0x1F2FF) ||
                 (cp >= 0x1F1E6 && cp <= 0x1F1FF) ||
                 (cp == 0x200D) ||
-                (cp >= 0xFE00 && cp <= 0xFE0F);
+                (cp >= 0xFE00 && cp <= 0xFE0F) ||
+                // WHY: стрелки, геометрия, звёзды, © ® ™ ° ¼½¾ ± × ÷ № •
+                // читаются XTTS непредсказуемо («стрелка», пропуск,
+                // сломанный слог). Пауза « , » согласована с эмодзи-
+                // политикой; тире/многоточие (2013/2014/2026) не задеты.
+                (cp >= 0x2190 && cp <= 0x21FF) ||
+                (cp >= 0x2B00 && cp <= 0x2BFF) ||
+                (cp >= 0x25A0 && cp <= 0x25FF) ||
+                (cp == 0x00A9) || (cp == 0x00AE) || (cp == 0x2122) ||
+                (cp == 0x00B0) ||
+                (cp >= 0x00BC && cp <= 0x00BE) ||
+                (cp == 0x00B1) || (cp == 0x00D7) || (cp == 0x00F7) ||
+                (cp == 0x2116) ||
+                (cp >= 0x2022 && cp <= 0x2023);
             if (!is_emoji) {
                 clean.append(text, i, step);
             } else {
@@ -4194,6 +4408,8 @@ static void send_tts_single_chunk(
         headers = curl_slist_append(headers, "Content-Type: application/json");
         curl_easy_setopt(http_handle, CURLOPT_TIMEOUT, 60L);
         curl_easy_setopt(http_handle, CURLOPT_CONNECTTIMEOUT, 15L);
+        // WHY: см. 12.4 — потокобезопасность curl в многопоточном процессе.
+        curl_easy_setopt(http_handle, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(http_handle, CURLOPT_XFERINFOFUNCTION, progress_callback);
         curl_easy_setopt(http_handle, CURLOPT_XFERINFODATA, nullptr);
         curl_easy_setopt(http_handle, CURLOPT_NOPROGRESS, 0L);
@@ -4237,7 +4453,7 @@ static void send_tts_async(const TtsRequest& req) {
     if (text.empty()) return;
 
     send_tts_single_chunk(text, req.voice, req.language, req.url,
-        req.stop_seq, req.bot_sfx, req.user_sfx, req.bot_pfx, req.user_pfx,
+        req.stop_seq, req.bot_sfx, req.user_sfx,
         req.chat_symb, req.person, req.bot);
 }
 
@@ -4270,15 +4486,17 @@ static void enqueue_tts(TtsRequest req, bool update_last = true) {
     if (g_cancel_tts_requests.load()) return;
     if (g_tts_muted.load()) return;
     // C3: Порядок блокировок — g_last_tts_mutex → g_tts_queue_mutex.
-    // WHY: обновляем g_last_tts_text ДО взятия g_tts_queue_mutex,
-    // чтобы порядок блокировок соответствовал задокументированному.
-    // Обратный порядок (очередь → last_tts) запрещён.
+    // WHY: раньше g_last_tts_text дописывался ДО повторной проверки
+    // cancel/muted под локом очереди: запрос дропался, а «повтори»
+    // озвучил бы текст, который никогда не произносился. Теперь оба
+    // лока вложены в документированном порядке (last → queue), и
+    // «обновил last ⇒ точно поставил в очередь» атомарно.
+    std::lock_guard<std::mutex> lk_last(g_last_tts_mutex);
+    std::lock_guard<std::mutex> lock(g_tts_queue_mutex);
     if (update_last && !req.text.empty()) {
-        std::lock_guard<std::mutex> lk_last(g_last_tts_mutex);
         if (!g_last_tts_text.empty()) g_last_tts_text += " ";
         g_last_tts_text += req.text;
     }
-    std::lock_guard<std::mutex> lock(g_tts_queue_mutex);
     // Повторная проверка под локом: флаг мог измениться между
     // проверкой сверху и взятием лока.
     if (g_cancel_tts_requests.load()) return;
@@ -4396,6 +4614,19 @@ static void print_user_prompt(const std::string& person) {
     fflush(stdout);
     g_initial_prompt_printed = true;
     g_need_blank_before_next = false;
+#ifdef _WIN32
+    // Запоминаем ряд, на котором стоит приглашение. Читаем ПОСЛЕ печати,
+    // поэтому ряд точный даже если перед приглашением была пустая строка.
+    // Сбой чтения (перенаправленный вывод) — ряд остаётся прежним,
+    // в 23.8 сработает запасной путь.
+    {
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(hOut, &csbi)) {
+            g_user_prompt_row = csbi.dwCursorPosition.Y;
+        }
+    }
+#endif
 }
 
 
@@ -4511,6 +4742,17 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                 std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
                 g_accumulated_text.clear();
             }
+            // WHY: «стоп»/reset очищали аккумулятор и pending в main, но
+            // аудио-поток, висевший в transcribe, ставил
+            // g_pending_llm_request=true ПОСЛЕ этой очистки (а его
+            // собственная 20.2 pending не трогала) — main отправлял в LLM
+            // фразу из убитой эпохи. Чистим pending здесь же.
+            {
+                std::lock_guard<std::mutex> lock(g_pending_llm_mutex);
+                g_pending_llm_request.store(false);
+                g_pending_llm_text.clear();
+            }
+            g_pending_continue_request.store(false);
             // WHY: единственная санкционированная точка стирания кольцевого
             // буфера из аудио-потока: состояние речи только что сброшено
             // (stop/reset/call/delete/regen), терять нечего. Эхо TTS и
@@ -4568,6 +4810,13 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
         if (vad_result == 1) {
             std::string dummy;
             allow_xtts_file(dummy, 0);
+            // WHY: allow_xtts_file кэширует значение глобально, а
+            // tts_allowed_prev — локально. Одиночный vad=1 в GENERATING
+            // (щелчок/кашель, короче interrupt_ms) писал 0 в файл-семафор,
+            // не трогая tts_allowed_prev: 20.5 дальше считал «разрешено»
+            // == кэшу и НЕ восстанавливал 1 — озвучка молчала до конца
+            // следующей реплики пользователя.
+            tts_allowed_prev = false;
         }
 
         // --- 20.8. Barge-in во время генерации ---
@@ -4594,9 +4843,16 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
 
                     // Захватываем речь с момента barge-in. speech_active = true —
                     // следующий же тик продолжит накопление через 20.9–20.11.
+                    // WHY: если речь УЖЕ шла (20.13 отправил текст посреди
+                    // фразы и main вошёл в GENERATING), отматывать
+                    // speech_start_ms к моменту barge-in нельзя — аудио между
+                    // старым началом фразы и barge-in выпадало из сегмента.
+                    const bool speech_was_active = speech_active;
                     speech_active = true;
                     g_speech_active.store(true);
-                    speech_start_ms = barge_speech_start;
+                    if (!speech_was_active) {
+                        speech_start_ms = barge_speech_start;
+                    }
                     last_speech_end_ms = current_time;
 
                     if (g_verbose_mode.load()) {
@@ -4607,12 +4863,25 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
             } else {
                 barge_in_start_ms = 0.0;
             }
-            continue;
+            // WHY: фраза, начатая во время генерации (barge-in или мягкий
+            // лимит 20.13), закончилась vad=2. Раньше выход здесь оставлял
+            // speech_active залпшим со старым speech_start_ms: следующий
+            // vad=2 транскрибировал 30-секундный хвост кольцевого буфера
+            // (эхо прерванного ответа) — бот отвечал сам себе, а реплика
+            // пользователя терялась. Пропускаем управление ниже: 20.11
+            // закроет сегмент и сохранит фразу в любом состоянии.
+            if (!(vad_result == 2 && speech_active)) {
+                continue;
+            }
         }
 
         barge_in_start_ms = 0.0;
 
-        if (state != BotState::IDLE) continue;
+        // WHY: не-IDLE пропускается, КРОМЕ закрытия сегмента (vad=2 при
+        // активной речи): сегмент обязан завершиться в любом состоянии,
+        // иначе speech_active залипает до следующей фразы (самодиалог).
+        if (state != BotState::IDLE &&
+            !(vad_result == 2 && speech_active)) continue;
 
         // --- 20.9. Начало речи ---
         if (vad_result == 1 && !speech_active) {
@@ -4661,7 +4930,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                         params.translate);
                     trim(seg_text);
                     if (!seg_text.empty() && !is_hallucination(seg_text) &&
-                        no_speech < 0.6f) {
+                        no_speech < 0.6f && !g_force_vad_reset.load()) {
                         bool is_duplicate = false;
                         {
                             std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
@@ -4718,6 +4987,22 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                         std::string text_lower = LowerCase(text);
                         bool command_like = looks_like_command(text_lower);
                         bool short_reply = is_short_valid_reply(text_lower);
+                        // WHY: «спасибо»/«thanks» — whitelist коротких
+                        // ответов, но на тишине (no_speech высокий) это
+                        // самая частая галлюцинация Whisper. На живой речи
+                        // «спасибо» проходит, на тишине — режется.
+                        // Команды не трогаем: их надо слышать всегда.
+                        if (short_reply && !command_like &&
+                            no_speech >= 0.5f) {
+                            if (g_verbose_mode.load()) {
+                                fprintf(stderr,
+                                    "[Whisper] Отброшен короткий ответ на "
+                                    "тишине (no_speech=%.2f): '%s'\n",
+                                    no_speech, text.c_str());
+                            }
+                            text.clear();
+                            short_reply = false;
+                        }
                         // WHY: фильтр смягчён. Раньше порог был utf8_length < 5 —
                         // это отбрасывало "ну-ка" (5 символов, на грани), "ага" (3),
                         // "эх" (2), "ох" (2). Теперь порог < 3 — остаются даже
@@ -4762,7 +5047,7 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                                     text.c_str());
                         }
                     }
-                    if (!text.empty()) {
+                    if (!text.empty() && !g_force_vad_reset.load()) {
                         bool is_duplicate = false;
                         {
                             std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
@@ -4824,7 +5109,8 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                         fprintf(stderr, "[AudioInput] Автопродолжение\n");
                     }
                 }
-                else if (!acc.empty() && !g_pending_llm_request.load()) {
+                else if (!acc.empty() && !g_pending_llm_request.load() &&
+                         !g_force_vad_reset.load()) {
                     // WHY: пользователь заговорил — отменяем запрошенный
                     // ранее auto-continue. Иначе 23.1 восстановит снимок,
                     // реплика будет потеряна, а E3 не закроет turn.
@@ -4867,7 +5153,8 @@ void audio_input_thread_func(whisper_context* ctx_wsp,
                 g_soft_limit_tokens.load() * 3;
             if (!snapshot.empty() &&
                 static_cast<int>(snapshot.size()) >= soft_limit_chars &&
-                !g_reset_in_progress.load()) {
+                !g_reset_in_progress.load() &&
+                !g_force_vad_reset.load()) {
                 std::string to_send;
                 {
                     std::lock_guard<std::mutex> lock(g_text_accumulator_mutex);
@@ -5352,7 +5639,7 @@ int run(int argc, char** argv) {
                 fprintf(stderr, "%s: WARNING: model is not multilingual, using English\n", __func__);
             }
         }
-        fprintf(stderr, "%s: processing, %d threads, lang = %s\n",
+        fprintf(stderr, "%s : processing, %d threads, lang = %s\n",
                 __func__, params.n_threads, params.language.c_str());
         fprintf(stderr, "\n");
     }
@@ -5423,6 +5710,11 @@ int run(int argc, char** argv) {
                         val = value.get<std::string>();
                     }
                     catch (const std::exception&) {
+                        // WHY: «stop_sequence»: 123 раньше пропадал молча —
+                        // turn'ы не закрывались, дебаг пресета занимал часы.
+                        fprintf(stderr,
+                            "[Instruct] Поле '%s' в пресете не строка — "
+                            "пропущено\n", clean_key.c_str());
                         continue;
                     }
                     val = normalize_template_token(val);
@@ -5638,6 +5930,10 @@ int run(int argc, char** argv) {
     }
 
     // --- 22.24. Загрузка сессии ---
+    // WHY: размер embd_inp СЕЙЧАС — это свежий системный промпт (22.22).
+    // Ниже 22.35.1 использует его, чтобы не декодировать <|eot_id|>
+    // после сессии, состоящей из одного системного блока.
+    const size_t fresh_sys_prompt_tokens = embd_inp.size();
     std::string path_session = params.path_session;
     std::vector<llama_token> session_tokens;
     bool session_loaded_ok = false;   // KV уже восстановлен из файла сессии
@@ -5925,8 +6221,8 @@ int run(int argc, char** argv) {
     // дробления: 768 символов — примерно 2–3 законченных предложения.
     g_soft_limit_tokens.store(std::min(256, params.ctx_size / 3));
     if (params.verbose) {
-        printf("[Limits] soft_limit_tokens=%d (capped from ctx_size/3=%d)\n",
-               g_soft_limit_tokens.load(), params.ctx_size / 3);
+        fprintf(stderr, "[Limits] soft_limit_tokens=%d (capped from ctx_size/3=%d)\n",
+                g_soft_limit_tokens.load(), params.ctx_size / 3);
     }
 
     // --- 22.32. Запуск фоновых потоков ---
@@ -6004,8 +6300,6 @@ int run(int argc, char** argv) {
         req.stop_seq = preset_d.stop_sequence;
         req.bot_sfx = preset_d.bot_suffix;
         req.user_sfx = preset_d.user_suffix;
-        req.bot_pfx = preset_d.bot_prefix;
-        req.user_pfx = preset_d.user_prefix;
         req.chat_symb = chat_symb;
         req.person = params.person;
         req.bot = current_bot_name;
@@ -6064,10 +6358,22 @@ int run(int argc, char** argv) {
                 batch.seq_id[i][0] = 0;
                 batch.logits[i] = ((offset + i) == total - 1) ? 1 : 0;
             }
-            if (llama_decode(active, batch)) {
-                fprintf(stderr, "[rebuild_kv] decode failed at offset %zu\n", offset);
-                return false;
-            }
+         if (llama_decode(active, batch)) {
+             fprintf(stderr, "[rebuild_kv] decode failed at offset %zu\n", offset);
+             // WHY: в KV легли только чанки [0, offset), а embd_inp уже
+             // содержит ВЕСЬ новый промпт; n_past при этом остался от
+             // прошлого диалога. Без выравнивания И1 нарушен, и следующий
+             // ход декодирует по позициям, которых в KV нет.
+             llama_memory_seq_rm(llama_get_memory(active), 0,
+                                 static_cast<int>(offset), -1);
+             embd_inp.resize(offset);
+             n_past = static_cast<int>(embd_inp.size());
+             n_session_consumed = n_past;
+             session_tokens = embd_inp;
+             fprintf(stderr, "[rebuild_kv] KV выровнен по декодированному "
+                     "префиксу: n_past=%d\n", n_past);
+             return false;
+         }
             offset += chunk;
         }
         n_past = static_cast<int>(embd_inp.size());
@@ -6245,7 +6551,13 @@ int run(int argc, char** argv) {
     //   хвосту, decode не вызывается); и открытый ход (сохранение после
     //   K-shift) — bot_suffix декодируется на n_past, И1/И2 восстанавливаются
     //   ДО первого user turn. Потоки llama не трогают, shared_lock достаточен.
-    if (session_loaded_ok) {
+    // WHY: сессия, совпадающая по длине со свежим системным промптом,
+    // НЕ содержит открытого assistant turn — декод <|eot_id|> после
+    // system block создавал «фантомное» закрытие при каждом рестарте.
+    // Для сессий длиннее промпта close_assistant_turn сам no-op, если
+    // хвост уже закрыт (идемпотентность по eot-хвосту).
+    if (session_loaded_ok &&
+        embd_inp.size() > fresh_sys_prompt_tokens) {
         std::shared_lock<std::shared_mutex> rlock(g_llama_rw_mutex);
         llama_context* active = g_ctx_llama_atomic.load();
         if (active) close_assistant_turn(active);
@@ -6297,6 +6609,7 @@ int run(int argc, char** argv) {
         std::string turn_search_query;
         std::string turn_search_data;
         bool turn_has_search = false;
+        bool turn_search_is_news = false; // дайджест = новости (11.4.1)
         bool turn_replica_printed = false;
 
         // --- 23.1. Автопродолжение после barge-in ---
@@ -6382,6 +6695,15 @@ int run(int argc, char** argv) {
                             g_pending_llm_request.store(false);
                             g_pending_llm_text.clear();
                         }
+                    }
+                    // WHY: 23.2 выше мог уже забрать pending в user_typed —
+                    // тогда проверка pending_voice выше всегда пуста, а
+                    // user_typed = buffer ЗАТИРАЛ голосовую реплику. Переносим
+                    // её в pending_voice и возвращаем в аккумулятор.
+                    if (pending_voice.empty() && user_typed_this &&
+                        !user_typed.empty()) {
+                        pending_voice = user_typed;
+                        user_typed.clear();
                     }
                     if (!pending_voice.empty()) {
                         std::lock_guard<std::mutex> ta(g_text_accumulator_mutex);
@@ -6490,14 +6812,72 @@ int run(int argc, char** argv) {
                     }
                     printf("\n");
                 } else {
-                    // WHY: console::readline_simple (console.cpp) ВСЕГДА
-                    // добавляет '\n' в конец line и печатает его. При
-                    // клавиатурном вводе (typed == true) строка "Адам: "
-                    // уже закрыта readline. printf("\n") здесь даёт
-                    // ЛИШНЮЮ пустую строку. Печатаем только status
-                    // (если есть) — без '\n'.
+                    // WHY: статус команды при клавиатурном вводе встаёт В
+                    // КОНЕЦ строки реплики — «Друг: погугли новости
+                    // [google]», как при голосовом вводе. На новую строку
+                    // статус не печатается никогда, к «Эмма:» не приклеивается:
+                    // строка реплики закрывается '\n' только ПОСЛЕ статуса.
+                    // readline после Enter может оставить курсор как на
+                    // следующей строке (эхо Enter), так и в конце строки
+                    // реплики — оба случая разбираются ниже через ряд,
+                    // сохранённый в 3.22.1. Windows — SetConsoleCursorPosition
+                    // (работает даже без VT-режима), POSIX —
+                    // ANSI-последовательность.
                     if (!status.empty()) {
-                        printf(" %s[%s]%s", C_CMD, status.c_str(), C_RESET);
+                        // Видимая ширина строки «Имя: текст»: имя (4), «: »
+                        // и текст. ANSI-коды цвета ширины не имеют.
+                        const int cols = static_cast<int>(
+                            utf8_length(make_padded_name(params.person)) +
+                            2 + utf8_length(text));
+                        bool cursor_moved = false;
+#ifdef _WIN32
+                        {
+                            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                            CONSOLE_SCREEN_BUFFER_INFO csbi;
+                            if (GetConsoleScreenBufferInfo(hOut, &csbi) &&
+                                cols < csbi.dwSize.X) {
+                                // Целевая строка — строка реплики пользователя:
+                                // статус дописывается В КОНЕЦ реплики, как
+                                // [tts] в конце строки Эммы. На новую строку
+                                // статус не печатается никогда. readline после
+                                // Enter либо перевёл курсор на строку ниже
+                                // (обычное эхо, реплика на строку выше), либо
+                                // оставил курсор в конце строки реплики —
+                                // сохранённый ряд 3.22.1 различает оба случая.
+                                int target_row = -1;
+                                if (g_user_prompt_row >= 0 &&
+                                    g_user_prompt_row <
+                                        csbi.dwCursorPosition.Y) {
+                                    // Эхо '\n' было: реплика на строку выше.
+                                    target_row = csbi.dwCursorPosition.Y - 1;
+                                } else if (g_user_prompt_row >= 0) {
+                                    // Эха не было: курсор в конце реплики.
+                                    target_row = csbi.dwCursorPosition.Y;
+                                } else if (csbi.dwCursorPosition.Y > 0) {
+                                    // Ряд приглашения неизвестен — запасной
+                                    // путь, как раньше: строка выше.
+                                    target_row = csbi.dwCursorPosition.Y - 1;
+                                }
+                                if (target_row >= 0) {
+                                    COORD pos;
+                                    pos.X = static_cast<SHORT>(cols);
+                                    pos.Y = static_cast<SHORT>(target_row);
+                                    cursor_moved =
+                                        (SetConsoleCursorPosition(hOut, pos) != 0);
+                                }
+                            }
+                        }
+#else
+                        printf("\033[1A\033[%dC", cols);
+                        fflush(stdout);
+                        cursor_moved = true;
+#endif
+                        if (!cursor_moved) {
+                            // Редкий сбой (перенаправленный вывод): статус на
+                            // своей строке, но с '\n' — слипания не будет.
+                            printf("\n");
+                        }
+                        printf(" %s[%s]%s\n", C_CMD, status.c_str(), C_RESET);
                         fflush(stdout);
                     }
                 }
@@ -6621,20 +7001,10 @@ int run(int argc, char** argv) {
             text_heard = "";
             if (!force_speak) continue;
         }
-        text_heard = std::regex_replace(text_heard, std::regex("\\s+$"), "");
-        text_heard_trimmed = text_heard;
-        trim(text_heard_trimmed);
-        if (!text_heard_trimmed.empty()) {
-            if (text_heard_trimmed[0] == '.') text_heard_trimmed.erase(0, 1);
-            if (!text_heard_trimmed.empty() && text_heard_trimmed[0] == '!')
-                text_heard_trimmed.erase(0, 1);
-        }
-        if (!text_heard_trimmed.empty()) {
-            size_t last_pos = text_heard_trimmed.length() - 1;
-            if (text_heard_trimmed[last_pos] == '.' ||
-                text_heard_trimmed[last_pos] == '!')
-                text_heard_trimmed.erase(last_pos, 1);
-        }
+        // WHY: regex "\s+$" компилировался на КАЖДУЮ итерацию цикла
+        // (20 мс), а работа над text_heard_trimmed была мёртвой — ниже
+        // text_heard_trimmed заново присваивается из text_heard (23.11).
+        // trim() эквивалентен и дешевле (см. WHY выше по секции).
         trim(text_heard);
         if (!text_heard.empty()) {
             if (text_heard[0] == '.' || text_heard[0] == '!') {
@@ -6687,8 +7057,34 @@ int run(int argc, char** argv) {
             "загугли", "угли",
             "google", "search", "find"
         };
+        // Триггеры поиска в ЛЮБОМ месте фразы («Эмма, поищи курс евро»,
+        // «ну найди мне новости»). Раньше здесь были только «погугли»-
+        // слова, а «поищи/найди/поиск» срабатывали лишь В НАЧАЛЕ фразы.
         static const std::vector<std::string> google_word_only = {
-            "погугли", "загугли", "нагугли"
+            "погугли", "загугли", "нагугли", "гугли",
+            "поищи", "найди", "поиск",
+            "google", "search"
+        };
+        // Вопросы-знания («что такое Байкал», «кто такой Пушкин») — тоже
+        // ход в поисковый сервер (модуль knowledge: Wikipedia → веб).
+        // ТОЛЬКО в начале фразы, чтобы не ловить такие вопросы посреди
+        // обычного разговора; запрос уходит в сервер целиком.
+        //
+        // v2: фразы-намерения «копни глубже» (сервер v24, модуль news_deep):
+        // «что случилось с долларом» читает свежую статью по теме,
+        // «подробнее про вторую новость» — новость №2 из дайджеста ЦЕЛИКОМ,
+        // «новости про Байкал» — тематический поиск с чтением статей.
+        // Запрос уходит в сервер ЦЕЛИКОМ (ParseCommandAndGetKeyword эти
+        // префиксы не вырезает), тему сервер выделит сам.
+        // Голые «расскажи подробнее» (без «про») не перехватываем —
+        // пусть Эмма продолжает свой рассказ из контекста.
+        static const std::vector<std::string> google_question_prefixes = {
+            "что такое", "что значит", "что означает",
+            "кто такой", "кто такая", "кто такие",
+            "где находится", "где расположен", "сколько стоит",
+            "что случилось", "что происходит", "что произошло",
+            "что за история", "подробнее про", "расскажи подробнее про",
+            "новости про", "новость про"
         };
         for (const auto& var : google_prefixes) {
             if (starts_with_prefix(text_heard_trimmed, var)) {
@@ -6699,6 +7095,14 @@ int run(int argc, char** argv) {
         if (!is_google) {
             for (const auto& var : google_word_only) {
                 if (contains_word(text_heard_trimmed, var)) {
+                    is_google = true;
+                    break;
+                }
+            }
+        }
+        if (!is_google) {
+            for (const auto& var : google_question_prefixes) {
+                if (starts_with_prefix(text_heard_trimmed, var)) {
                     is_google = true;
                     break;
                 }
@@ -6751,9 +7155,12 @@ int run(int argc, char** argv) {
                         contains_word(text_heard_trimmed, bot_name_accusative)) {
                         name_found = true;
                     }
-                    // Короткая форма: первые 3 символа имени (если >= 3).
+                    // Короткая форма: первые 3 СИМВОЛА имени (если >= 3).
+                    // WHY: substr(0, 3) резал по БАЙТАМ — для кириллицы
+                    // «эмма» давал «э» + полбайта «м», contains_word не
+                    // совпадал никогда, ветка была мёртвой.
                     if (!name_found && bot_name_lower.size() >= 3) {
-                        std::string short_form = bot_name_lower.substr(0, 3);
+                        std::string short_form = utf8_substr(bot_name_lower, 0, 3);
                         if (contains_word(text_heard_trimmed, short_form)) {
                             name_found = true;
                         }
@@ -6815,6 +7222,22 @@ int run(int argc, char** argv) {
             }
         }
 
+        // WHY: «удалить»/«сбросить»/«перегенерируй» — частотные слова
+        // обычной речи («как удалить приложение»). При совпадении внутри
+        // фразы delete резал последний обмен, reset — весь контекст, и обе
+        // команды обходили rate-limit (is_high_priority). Теперь
+        // разрушающие команды распознаются, только когда фраза СОСТОИТ из
+        // команды (до 4 слов — как у «стоп», 11.1).
+        if (user_command == "reset" || user_command == "delete" ||
+            user_command == "regenerate") {
+            int cmd_words = 1;
+            for (size_t ci = 1; ci < text_heard_trimmed.size(); ++ci) {
+                if (text_heard_trimmed[ci] == ' ' &&
+                    text_heard_trimmed[ci - 1] != ' ') cmd_words++;
+            }
+            if (cmd_words > 4) user_command.clear();
+        }
+
         // Ограничение частоты команд.
         if (!user_command.empty() && !new_command_allowed) {
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
@@ -6873,12 +7296,14 @@ int run(int argc, char** argv) {
                 turn_replica_printed = true;
                 std::string url = params.google_url + "google?q=" + UrlEncode(query);
                 std::string google_resp = send_curl(url);
-                std::string digest = make_search_digest(google_resp);
+                std::string digest = make_search_digest(google_resp,
+                                        search_query_wants_numbers(query));
                 // Данные — в контекст этого хода. TTS здесь не вызываем:
                 // ответ сформирует сама Эмма в 23.14/23.15.
                 turn_search_query = query;
                 turn_search_data = digest;
                 turn_has_search = true;
+                turn_search_is_news = digest_is_news(digest);
                 // Кэш для regen этого хода (22.34.1 → 23.13 regen).
                 last_search_query = query;
                 last_search_data = digest;
@@ -6989,7 +7414,6 @@ int run(int argc, char** argv) {
             // (она закрывает turn через D3).
             if (!past_prev_arr.empty() && !text_heard_prev.empty()) {
                 n_past_prev = past_prev_arr.back();
-                past_prev_arr.pop_back();
                 int rollback_num = static_cast<int>(embd_inp.size()) - n_past_prev;
                 if (rollback_num > 0 && rollback_num <= static_cast<int>(embd_inp.size())) {
                     // Сначала seq_rm по ЦЕЛЕВОЙ позиции, потом усечение
@@ -7016,6 +7440,11 @@ int run(int argc, char** argv) {
                         text_heard = text_heard_prev;
                         trim(text_heard);
                         rollback_success = true;
+                        // WHY: pop_back только при УСПЕХЕ. Раньше граница
+                        // удалялась ДО валидации: при отказе regen команда
+                        // delete теряла эту границу навсегда, вопреки
+                        // комментарию «при отказе НЕ трогаем».
+                        past_prev_arr.pop_back();
                         g_regen_pending.store(true);
                     }
                 }
@@ -7066,11 +7495,22 @@ int run(int argc, char** argv) {
                         }
                     }
                 }
+                // Вопросы-знания («что такое …») тоже ходили в сервер (23.12) —
+                // иначе regen такого хода отвечал без данных, из головы.
+                if (!regen_is_google) {
+                    for (const auto& var : google_question_prefixes) {
+                        if (starts_with_prefix(regen_lower, var)) {
+                            regen_is_google = true;
+                            break;
+                        }
+                    }
+                }
                 if (regen_is_google) {
                     turn_search_query = ParseCommandAndGetKeyword(regen_lower, "google");
                     trim(turn_search_query);
                     turn_search_data = last_search_data;
                     turn_has_search = true;
+                    turn_search_is_news = digest_is_news(turn_search_data);
                 }
             }
             show_user_replica(text_heard, "regen", user_input_from_keyboard);
@@ -7129,7 +7569,7 @@ int run(int argc, char** argv) {
             show_user_replica(text_heard, "del", user_input_from_keyboard);
             if (!past_prev_arr.empty()) {
                 n_past_prev = past_prev_arr.back();
-                past_prev_arr.pop_back();
+                bool delete_ok = false;
                 int rollback_num = static_cast<int>(embd_inp.size()) - n_past_prev;
                 if (rollback_num > 0 && rollback_num <= static_cast<int>(embd_inp.size())) {
                     // Сначала seq_rm по ЦЕЛЕВОЙ позиции (И1), потом усечение
@@ -7145,6 +7585,11 @@ int run(int argc, char** argv) {
                         }
                     }
                     if (rm_ok) {
+                        // WHY: граница consumed только когда KV реально
+                        // откатился. Снятие до валидации уничтожало её при
+                        // отказе, и следующий «удали» бил по более раннему
+                        // обмену. Порядок тот же, что уже принят в regen.
+                        past_prev_arr.pop_back();
                         embd_inp.erase(embd_inp.end() - rollback_num, embd_inp.end());
                         n_past = static_cast<int>(embd_inp.size());
                         n_session_consumed = n_past;
@@ -7161,13 +7606,18 @@ int run(int argc, char** argv) {
                                 close_assistant_turn(active);
                             }
                         }
+                        delete_ok = true;
                     }
-                    last_command_time = std::chrono::steady_clock::now();
-                    new_command_allowed = 0;
-                    // C4: очищаем g_last_tts_text перед enqueue.
-                    { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
-                    enqueue_tts(make_tts_req("Удалено"));
                 }
+                last_command_time = std::chrono::steady_clock::now();
+                new_command_allowed = 0;
+                // C4: очищаем g_last_tts_text перед enqueue.
+                { std::lock_guard<std::mutex> lock(g_last_tts_mutex); g_last_tts_text.clear(); }
+                // WHY: команда уже потреблена — реплика показана со статусом
+                // [del]. «Удалено» вне ветки rm_ok было ложным подтверждением
+                // (в KV ничего не удалено), а при rollback_num == 0 не
+                // звучало вообще ничего — пауза выглядела как зависание.
+                enqueue_tts(make_tts_req(delete_ok ? "Удалено" : "Нечего удалять"));
             }
             else {
                 // C4: очищаем g_last_tts_text перед enqueue.
@@ -7543,14 +7993,34 @@ int run(int argc, char** argv) {
                     if (turn_search_data.empty()) {
                         safe_user_text += "\n[Данные по запросу «" + turn_search_query
                             + "» получить не удалось. Скажи об этом коротко.]";
+                    } else if (turn_search_is_news) {
+                        // Новости: НЕ зачитывать список дословно и официально.
+                        // Живой пересказ 3-5 самых интересных сюжетов своими
+                        // словами, как подруга делится свежими слухами.
+                        safe_user_text += "\n[Это свежие новости из интернета: "
+                            + turn_search_data
+                            + ". НЕ зачитывай их списком и дословно. Перескажи "
+                            "3-5 самых интересных сюжетов своими словами: живым "
+                            "разговорным тоном, от себя, с эмоцией и своим "
+                            "мнением, без номеров и без «новость номер…». Цифры, "
+                            "имена и названия передавай точно, ничего не "
+                            "выдумывай. Если данные кончаются многоточием …, не "
+                            "сочиняй продолжение списка — предложи погуглить ещё.]";
                     } else {
                         safe_user_text += "\n[Найдено в интернете по запросу «"
                             + turn_search_query + "»: " + turn_search_data
-                            + ". Используй эти данные в ответе.]";
+                            + ". Это данные живого поиска: отвечай по ним на "
+                            "вопрос пользователя своими словами, как умный "
+                            "помощник, а не как диктор с докладом. Цифры, имена "
+                            "и названия передавай точно, не меняй и не округляй, "
+                            "ничего не придумывай. Не упоминай, что данные "
+                            "откуда-то получены. Если данные кончаются "
+                            "многоточием …, не сочиняй продолжение.]";
                     }
                     turn_has_search = false;
                     turn_search_data.clear();
                     turn_search_query.clear();
+                    turn_search_is_news = false;
                 }
 
                 auto append_part = [&](const std::string& part, bool parse_special) {
@@ -7781,6 +8251,27 @@ int run(int argc, char** argv) {
                     llama_context* active_ctx = g_ctx_llama_atomic.load();
                     if (!active_ctx) { done = true; break; }
 
+                    // WHY: вырожденный случай — текущий ход сам не влезает
+                    // даже в полностью освобождённый контекст (огромная
+                    // вставка, лимит n_keep). K-shift здесь бессилен
+                    // (n_left = 0), decode чанка за n_ctx молча терял
+                    // реплику, и модель отвечала, не увидев текст
+                    // пользователя. Рвём ход честно.
+                    if (static_cast<int>(embd.size()) > n_ctx - n_keep) {
+                        fprintf(stderr,
+                            "[ctx] Текущий ход (%zu ток) не помещается в "
+                            "контекст (%d) даже после ротации (n_keep=%d). "
+                            "Ход прерван, реплика не отправлена.",
+                            embd.size(), n_ctx, n_keep);
+                        done = true;
+                        was_interrupted = true;
+                        g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
+                        g_interrupt_processed.store(true);
+                        close_assistant_turn(active_ctx);
+                        g_bot_state.store(BotState::IDLE);
+                        break;
+                    }
+
                     llama_memory_t mem = llama_get_memory(active_ctx);
 
                     static const bool is_iswa_model =
@@ -7812,6 +8303,11 @@ int run(int argc, char** argv) {
                             was_interrupted = true;
                             g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
                             g_interrupt_processed.store(true);
+                            // WHY: ход рвётся до 23.17, а 23.17 при
+                            // was_interrupted && !MANUAL_STOP close_assistant_turn
+                            // НЕ вызывает — assistant turn остался бы открытым
+                            // до конца диалога (И2). Лок уже взят (unique).
+                            close_assistant_turn(active_ctx);
                             g_bot_state.store(BotState::IDLE);
                             break;
                         }
@@ -7875,6 +8371,61 @@ int run(int argc, char** argv) {
                         }
                     }
 
+                    // WHY: окно K-shift режет по токенам, не по границам
+                    // ходов. Разрез в середине старого assistant turn'а или
+                    // по его <|eot_id|> приклеивал реплику пользователя к
+                    // чужому незакрытому ответу — И2 нарушалась ВНУТРИ
+                    // истории (деградация роли и линии повествования).
+                    // Сдвигаем конец окна к первой границе хода: удаляются
+                    // только ЦЕЛИКОМ закрытые ходы (eot уходит вместе с
+                    // репликой, хвост начинается с чистого turn'а).
+                    if (n_discard_local > 0) {
+                        std::vector<llama_token> eot_tokens =
+                            llama_tokenize_ex(active_ctx, preset_d.bot_suffix,
+                                            /*add_bos=*/false,
+                                            /*parse_special=*/true);
+                        if (!eot_tokens.empty()) {
+                            const int eot_len =
+                                static_cast<int>(eot_tokens.size());
+                            for (int p = n_keep;
+                                p + eot_len <= n_keep + n_discard_local;
+                                ++p) {
+                                bool match = true;
+                                for (int e = 0; e < eot_len; ++e) {
+                                    if (embd_inp[p + e] != eot_tokens[e]) {
+                                        match = false;
+                                        break;
+                                    }
+                                }
+                                if (match) {
+                                    n_discard_local = (p + eot_len) - n_keep;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // WHY: скан выше урезает сброс до ПЕРВОЙ границы хода,
+                    // то есть освобождает МИНИМУМ токенов (короткий старый
+                    // обмен — 50–150 ток вместо целевых ~1/8 хвоста). Если
+                    // освобождённого меньше дефицита, физическое место в KV
+                    // после сдвига не появится: decode ниже вернёт ошибку на
+                    // середине хода, откат вернёт n_past к прежнему значению,
+                    // и следующая попытка повторит тот же расклад. Обнуляем
+                    // сброс — управление уходит в существующий final-fallback
+                    // с усечением до n_keep. Там место гарантировано: размер
+                    // хода проверен в начале секции (embd <= n_ctx - n_keep),
+                    // значит n_keep + embd.size() <= n_ctx.
+                    if (n_discard_local > 0 &&
+                        n_past + static_cast<int>(embd.size()) - n_discard_local > n_ctx) {
+                        if (params.verbose) {
+                            fprintf(stderr,
+                                "\n[KShift] Сброс %d ток не покрывает дефицит "
+                                "(n_past=%d, embd=%zu, ctx=%d) — усечение до "
+                                "n_keep=%d\n",
+                                n_discard_local, n_past, embd.size(), n_ctx, n_keep);
+                        }
+                        n_discard_local = 0;
+                    }
                     if (!k_shift_enabled || !llama_memory_can_shift(mem)) {
                         if (params.verbose) {
                             fprintf(stderr, "\n[KShift] can_shift=false "
@@ -7899,6 +8450,9 @@ int run(int argc, char** argv) {
                             was_interrupted = true;
                             g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
                             g_interrupt_processed.store(true);
+                            // WHY: см. iSWA-ветку — без close_assistant_turn
+                            // ход остаётся незакрытым навсегда (И2).
+                            close_assistant_turn(active_ctx);
                             g_bot_state.store(BotState::IDLE);
                             break;
                         }
@@ -7988,6 +8542,9 @@ int run(int argc, char** argv) {
                             was_interrupted = true;
                             g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
                             g_interrupt_processed.store(true);
+                            // WHY: см. iSWA-ветку — без close_assistant_turn
+                            // ход остаётся незакрытым навсегда (И2).
+                            close_assistant_turn(active_ctx);
                             g_bot_state.store(BotState::IDLE);
                             break;
                         }
@@ -8077,6 +8634,25 @@ int run(int argc, char** argv) {
                     }
 
                     if (chunk_failed) {
+                        // Раньше: decode_failed → continue. Следующая
+                        // итерация шла в сэмплирование с пустым embd:
+                        // после провалившегося decode логитов нет
+                        // (n_outputs == 0), и llama_get_logits_ith(-1)
+                        // ронял процесс — "invalid logits id -1 ..."
+                        // и GGML_ASSERT в llama-sampler.cpp:941.
+                        // Теперь ход рвётся честно: откат KV, закрытие
+                        // assistant turn (И2), IDLE — Эмма молчит,
+                        // пользователь повторяет реплику, контекст цел.
+                        // Диагностика корня: если повторится, числа
+                        // покажут, чем был забит контекст в момент сбоя
+                        // (n_past == n_ctx → край переполнения; огромный
+                        // embd → ход не влез; n_past == 0 → сборка хода).
+                        fprintf(stderr,
+                            "\n[ctx] decode не удался на чанке с "
+                            "позиции %d (из %d ток), n_past=%d, "
+                            "n_ctx=%d, n_keep=%d. Ход прерван без "
+                            "ответа — повторите реплику.\n",
+                            decoded, total_to_decode, n_past, n_ctx, n_keep);
                         llama_memory_seq_rm(llama_get_memory(active_ctx), 0,
                                             n_past, -1);
                         embd.clear();
@@ -8085,22 +8661,18 @@ int run(int argc, char** argv) {
                         if (session_tokens.size() > embd_inp.size()) {
                             session_tokens.resize(embd_inp.size());
                         }
-                        decode_failed = true;
+                        was_interrupted = true;
+                        g_interrupt_reason.store(InterruptReason::HOTKEY_STOP);
+                        g_interrupt_processed.store(true);
+                        // Ход разорван до 23.17 — как в iSWA-ветке:
+                        // 23.17 при was_interrupted close_assistant_turn
+                        // НЕ вызывает, значит закрываем сами (И2).
+                        close_assistant_turn(active_ctx);
+                        g_bot_state.store(BotState::IDLE);
+                        done = true;
+                        break;
                     }
                 }
-            }
-
-            if (decode_failed) {
-                empty_iterations++;
-                if (empty_iterations > MAX_EMPTY_ITERATIONS) {
-                    if (params.verbose) {
-                        fprintf(stderr, "\n[Generation] Слишком много сбоев "
-                                "decode (%d), выход\n", empty_iterations);
-                    }
-                    done = true;
-                    break;
-                }
-                continue;
             }
 
             // WHY: empty_iterations сбрасывает только УСПЕШНЫЙ decode.
@@ -8454,8 +9026,12 @@ int run(int argc, char** argv) {
                         // бесконечно при длинных think-блоках. 256 было мало:
                         // закрывающий тег мог не поместиться в окно.
                         if (think_tag_buffer.size() > 4096) {
+                            // WHY: окно ужималось до 256 байт вопреки
+                            // собственному комментарию; «</think>», разрезанный
+                            // границей обрезки, не находился никогда, и весь
+                            // остаток хода считался think-блоком.
                             think_tag_buffer = think_tag_buffer.substr(
-                                think_tag_buffer.size() - 256);
+                                think_tag_buffer.size() - 4096);
                         }
                         // Проверяем открывающий тег — в накопленном буфере,
                         // а не в одном токене. Обрабатываем только если ещё
@@ -8600,6 +9176,23 @@ int run(int argc, char** argv) {
                             if (params.min_tokens > 0 &&
                                 tokens_in_reply < params.min_tokens &&
                                 !is_name_antiprompt) {
+                                // WHY: при эскалации совпадение раньше НЕ
+                                // резалось из tts_smart_buffer/text_to_speak:
+                                // служебный маркер уходил в XTTS и консоль, а
+                                // на следующем токене суффикс уже не совпадал
+                                // (проверка строго по хвосту) — второго
+                                // шанса отрезать не было никогда.
+                                std::string combined_esc =
+                                    tts_smart_buffer + text_to_speak;
+                                size_t esc_pos =
+                                    combined_esc.rfind(antiprompt_matched);
+                                if (esc_pos != std::string::npos) {
+                                    combined_esc =
+                                        combined_esc.substr(0, esc_pos);
+                                    trim_spaces_only(combined_esc);
+                                    tts_smart_buffer = combined_esc;
+                                    text_to_speak.clear();
+                                }
                                 temp_next = params.temp + 0.3f;
                             } else {
                                 // Антипромпт лежит ЧАСТЬЮ в tts_smart_buffer
@@ -8642,31 +9235,49 @@ int run(int argc, char** argv) {
                                             antiprompt_matched.c_str(), rollback,
                                             embd_inp.size(), n_past);
                                     }
-                                    // Защита: откатываем только если токенов
-                                    // ровно столько, сколько влезает в embd_inp.
-                                    // Если rollback больше embd_inp — значит,
-                                    // токенизация не совпала с тем, что в KV
-                                    // (например, антипромпт был собран из другого
-                                    // контекста). В этом случае НЕ откатываем —
-                                    // лучше оставить как было, чем сломать KV.
+                                    // Защита: откатываем только если токены
+                                    // антипромпта влезают в embd_inp ПЛЮС ещё
+                                    // не декодированный хвост embd.
+                                    // WHY: токен, завершивший антипромпт,
+                                    // кладётся в embd (23.16.8.4) и попадает в
+                                    // embd_inp только на СЛЕДУЮЩЕЙ итерации
+                                    // (23.16.7). Сверка хвоста embd_inp с
+                                    // ПОЛНОЙ ретокенизацией ap_tokens была
+                                    // смещена ровно на этот токен:
+                                    // suffix_matches = false почти всегда,
+                                    // откат пропускался и «Адам:» оставался
+                                    // в KV (симптом «Адам, Адам»).
+                                    const int pending_ap =
+                                        static_cast<int>(embd.size());
+                                    const int rollback_rest =
+                                        rollback - pending_ap;
                                     if (rollback > 0 &&
-                                        rollback <= static_cast<int>(embd_inp.size())) {
-                                        // Проверяем, что последние rollback
-                                        // токенов embd_inp действительно
-                                        // совпадают с ap_tokens. Если нет —
-                                        // антипромпт попал в text_to_speak,
-                                        // но не в embd_inp (например, был
-                                        // частью более длинного токена).
-                                        // Тогда откат не нужен.
+                                        rollback_rest >= 0 &&
+                                        rollback_rest <= static_cast<int>(embd_inp.size())) {
+                                        // Проверяем, что хвост embd_inp
+                                        // (rollback_rest токенов) + ожидающий
+                                        // embd (pending_ap токенов) совпадают
+                                        // с ap_tokens. Если нет — антипромпт
+                                        // был собран из других токенов, откат
+                                        // не нужен (лучше оставить как было,
+                                        // чем сломать KV).
                                         bool suffix_matches = true;
-                                        {
+                                        if (rollback_rest > 0) {
                                             size_t off = embd_inp.size() -
-                                                         static_cast<size_t>(rollback);
-                                            for (int k = 0; k < rollback; ++k) {
+                                                         static_cast<size_t>(rollback_rest);
+                                            for (int k = 0; k < rollback_rest; ++k) {
                                                 if (embd_inp[off + k] != ap_tokens[k]) {
                                                     suffix_matches = false;
                                                     break;
                                                 }
+                                            }
+                                        }
+                                        for (int k = 0;
+                                             suffix_matches && k < pending_ap; ++k) {
+                                            if (embd[static_cast<size_t>(k)] !=
+                                                ap_tokens[rollback_rest + k]) {
+                                                suffix_matches = false;
+                                                break;
                                             }
                                         }
                                         if (suffix_matches) {
@@ -8674,14 +9285,25 @@ int run(int argc, char** argv) {
                                             // позицией, и только при успехе меняем
                                             // embd_inp. Иначе при неудаче seq_rm
                                             // embd_inp уже усечён, а KV — нет (И1).
+                                            // pending-токены в KV НЕ декодированы,
+                                            // поэтому seq_rm идёт до
+                                            // embd_inp.size() - rollback_rest.
                                             int new_n_past =
-                                                static_cast<int>(embd_inp.size()) - rollback;
+                                                static_cast<int>(embd_inp.size()) - rollback_rest;
                                             bool rm_ok = llama_memory_seq_rm(
                                                 llama_get_memory(active_ap), 0,
                                                 new_n_past, -1);
                                             if (rm_ok) {
-                                                embd_inp.erase(embd_inp.end() - rollback,
-                                                            embd_inp.end());
+                                                if (rollback_rest > 0) {
+                                                    embd_inp.erase(
+                                                        embd_inp.end() - rollback_rest,
+                                                        embd_inp.end());
+                                                }
+                                                // WHY: недекодированный хвост
+                                                // антипромпта из embd — дроп:
+                                                // в KV его нет, в embd_inp его
+                                                // больше не будет.
+                                                embd.clear();
                                                 n_past = new_n_past;
                                                 n_session_consumed = n_past;
                                                 if (session_tokens.size() > embd_inp.size()) {
@@ -8736,12 +9358,15 @@ int run(int argc, char** argv) {
                     text_to_speak.clear();
 
                     auto enqueue_tts_chunk = [&](std::string to_send) {
-                        if (!preset_d.stop_sequence.empty())
-                            to_send = string_replace_all(to_send,
-                                preset_d.stop_sequence, "");
-                        if (!preset_d.bot_suffix.empty())
-                            to_send = string_replace_all(to_send,
-                                preset_d.bot_suffix, "");
+                        // WHY: чистились только stop_sequence и bot_suffix;
+                        // user_suffix и слова --stop-words (все входят в
+                        // stop_strings) доезжали до XTTS, если стоп-строка
+                        // обрезала ход в 23.16.8.3 частично.
+                        for (const auto& s : preset_d.stop_strings) {
+                            if (!s.empty()) {
+                                to_send = string_replace_all(to_send, s, "");
+                            }
+                        }
 
                         bool was_space_terminated = false;
                         if (!to_send.empty()) {
@@ -8936,14 +9561,35 @@ int run(int argc, char** argv) {
                                 // embd_inp. Повтор мог быть собран из других токенов,
                                 // тогда откат разъедет embd_inp и KV (И1). Не совпало
                                 // — откат пропускаем, остаётся temp-подстройка.
+                                // WHY (зеркало антипромптов): needle
+                                // включает текст ТЕКУЩЕГО токена, который
+                                // лежит в embd, а не в embd_inp. Сверка
+                                // хвоста embd_inp с полной ретокенизацией
+                                // была смещена на 1 токен — откат
+                                // пропускался, temp не поднимался.
+                                const int pending_sq =
+                                    static_cast<int>(embd.size());
+                                const int rollback_rest =
+                                    rollback_num - pending_sq;
                                 bool suffix_matches =
                                     rollback_num > 0 &&
-                                    rollback_num <= static_cast<int>(embd_inp.size());
+                                    rollback_rest >= 0 &&
+                                    rollback_rest <= static_cast<int>(embd_inp.size());
                                 if (suffix_matches) {
-                                    size_t off = embd_inp.size() -
-                                                 static_cast<size_t>(rollback_num);
-                                    for (int k = 0; k < rollback_num; ++k) {
-                                        if (embd_inp[off + k] != tokens_to_del[k]) {
+                                    if (rollback_rest > 0) {
+                                        size_t off = embd_inp.size() -
+                                                     static_cast<size_t>(rollback_rest);
+                                        for (int k = 0; k < rollback_rest; ++k) {
+                                            if (embd_inp[off + k] != tokens_to_del[k]) {
+                                                suffix_matches = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    for (int k = 0;
+                                         suffix_matches && k < pending_sq; ++k) {
+                                        if (embd[static_cast<size_t>(k)] !=
+                                            tokens_to_del[rollback_rest + k]) {
                                             suffix_matches = false;
                                             break;
                                         }
@@ -8955,18 +9601,43 @@ int run(int argc, char** argv) {
                                     // трогаем ни KV, ни embd_inp (И1).
                                     int new_n_past =
                                         static_cast<int>(embd_inp.size()) -
-                                        rollback_num;
+                                        rollback_rest;
                                     bool rm_ok = llama_memory_seq_rm(
                                         llama_get_memory(active_ctx), 0,
                                         new_n_past, -1);
                                     if (rm_ok) {
-                                        embd_inp.erase(embd_inp.end() - rollback_num,
-                                                       embd_inp.end());
+                                        if (rollback_rest > 0) {
+                                            embd_inp.erase(
+                                                embd_inp.end() - rollback_rest,
+                                                embd_inp.end());
+                                        }
+                                        embd.clear();
                                         n_past = new_n_past;
                                         n_session_consumed = n_past;
                                         if (session_tokens.size() >
                                             embd_inp.size()) {
                                             session_tokens.resize(embd_inp.size());
+                                        }
+                                        // WHY: логиты в контексте посчитаны для
+                                        // позиции ПОСЛЕ удалённого хвоста. Идти в
+                                        // сэмплер нельзя: следующая итерация увидит
+                                        // пустой embd (decode_skipped) и выберет
+                                        // токен по распределению, которого в KV
+                                        // уже нет. Снимаем клетку последнего
+                                        // оставшегося токена и кладём его в embd —
+                                        // следующий decode вернёт его на ту же
+                                        // позицию и пересчитает логиты (И1 цел).
+                                        if (n_past > 0 && !embd_inp.empty()) {
+                                            llama_memory_seq_rm(
+                                                llama_get_memory(active_ctx), 0,
+                                                n_past - 1, -1);
+                                            embd.push_back(embd_inp.back());
+                                            embd_inp.pop_back();
+                                            n_past = static_cast<int>(embd_inp.size());
+                                            n_session_consumed = n_past;
+                                            if (session_tokens.size() > embd_inp.size()) {
+                                                session_tokens.resize(embd_inp.size());
+                                            }
                                         }
                                         // text_to_speak здесь УЖЕ ПУСТ
                                         // (перелит в tts_smart_buffer в
@@ -9083,16 +9754,12 @@ int run(int argc, char** argv) {
                     }
 
                     // --- 23.16.8.11. Паттерны циклов ---
-                    if (out_token_str.find("ineline") != std::string::npos ||
-                        out_token_str.find("olen") != std::string::npos ||
-                        out_token_str.find("elin") != std::string::npos ||
-                        out_token_str.find("linelin") != std::string::npos) {
-                        if (params.verbose)
-                            fprintf(stderr, "[Generation] Паттерн цикла '%s'\n",
-                                    out_token_str.c_str());
-                        done = true;
-                        break;
-                    }
+                    // WHY: хардкод «ineline/olen/elin/linelin» удалён —
+                    // остаток под конкретную прошлую персону (нарушал
+                    // принцип «код не знает персоны»): любое имя с
+                    // «елин»/«olen» (Ангелина, Олена, Галина) рвало ответ
+                    // на первом же токене. Повторы покрывают seqrep
+                    // (23.16.8.9) и loop detection (23.16.8.10).
 
                     // --- 23.16.8.12. Повтор одного символа ---
                     if (out_token_str.length() > 10) {
@@ -9465,4 +10132,4 @@ int main(int argc, const char** argv_UTF8) {
     });
     return run(argc, argv_UTF8);
 }
-#endif   
+#endif   
