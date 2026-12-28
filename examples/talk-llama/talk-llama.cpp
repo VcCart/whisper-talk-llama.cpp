@@ -1376,8 +1376,17 @@ struct whisper_params {
     float temp = 0.60f;
     int32_t top_k = 40;
     float top_p = 0.88f;
-    float min_p = 0.0f;
-    float repeat_penalty = 1.10f;
+    // WHY: min_p=0.05 срезает мусорный хвост распределения (где живут
+    // обрывки спецтокенов и английские вкрапления), не душа разнообразие.
+    // Меньше мусора в text_to_speak → реже срабатывают антипромпты и
+    // loop-detection → реже эскалация в smpl_high_temp (temp=2.0), которая
+    // без min_p выдавала нестабильные ответы.
+    float min_p = 0.05f;
+    // WHY: 1.10 на окне repeat_last_n=256 в русской диалоговой речи штрафует
+    // частотные падежные токены ("что", "ну", "-то") и ломает согласования
+    // в длинных репликах. 1.05 + seqrep (уже включен) держат повторы под
+    // контролем, но текст грамматически ровнее.
+    float repeat_penalty = 1.05f;
     int repeat_last_n = 128;
     int n_keep = N_KEEP_MIN;
     bool auto_n_keep = true;
@@ -4100,16 +4109,19 @@ static void send_tts_single_chunk(
                 (cp >= 0x1F1E6 && cp <= 0x1F1FF) ||
                 (cp == 0x200D) ||
                 (cp >= 0xFE00 && cp <= 0xFE0F) ||
-                // WHY: стрелки, геометрия, звёзды, © ® ™ ° ¼½¾ ± × ÷ № •
+                // WHY: стрелки, геометрия, звёзды, © ® ™ ° ± × ÷ № •
                 // читаются XTTS непредсказуемо («стрелка», пропуск,
                 // сломанный слог). Пауза « , » согласована с эмодзи-
                 // политикой; тире/многоточие (2013/2014/2026) не задеты.
+                // v304: ¼½¾ УБРАНЫ из списка — это не мусор, а данные:
+                // их раскрывает в слова нормализатор XTTS-сервера
+                // (VULGAR_FRACTIONS). ⅐…⅞ (U+2150–U+215E) и раньше
+                // проходили свободно.
                 (cp >= 0x2190 && cp <= 0x21FF) ||
                 (cp >= 0x2B00 && cp <= 0x2BFF) ||
                 (cp >= 0x25A0 && cp <= 0x25FF) ||
                 (cp == 0x00A9) || (cp == 0x00AE) || (cp == 0x2122) ||
                 (cp == 0x00B0) ||
-                (cp >= 0x00BC && cp <= 0x00BE) ||
                 (cp == 0x00B1) || (cp == 0x00D7) || (cp == 0x00F7) ||
                 (cp == 0x2116) ||
                 (cp >= 0x2022 && cp <= 0x2023);
@@ -5442,6 +5454,28 @@ int run(int argc, char** argv) {
             params.min_tokens = std::max(20, params.ctx_size / 256);
         }
 
+        // --- 22.2.1. Авто-квантование KV-кэша под XTTS-соседа ---
+        // WHY: на 12 ГБ карте вместе с whisper+llama работает XTTS (~3.5-4 ГБ).
+        // KV f16 при ctx 8192 для Llama-3 8B = 128 КиБ/токен = 1.00 ГиБ,
+        // q8_0 = 68 КиБ/токен = 0.53 ГиБ. Освобождённые ~0.5 ГиБ — это запас
+        // под пики XTTS, из-за которых иначе cudaMalloc спиллит и тормозит.
+        // ВАЖНО: q8_0 V-кэша допустим ТОЛЬКО с flash attention, поэтому
+        // включаем только при -fa. K-shift на CUDA с квантованным K не
+        // работает — но ветка 22.3/23.16.5 уже умеет hard-truncate fallback,
+        // это штатный сценарий, написанный в коде раньше.
+        // Откат: передать --cache-type-k f16 --cache-type-v f16 явно.
+        if (params.flash_attn && !params.flash_attn_disable && params.use_gpu &&
+            params.cache_type_k.empty() && params.cache_type_v.empty()) {
+            params.cache_type_k = "q8_0";
+            params.cache_type_v = "q8_0";
+            if (params.verbose) {
+                fprintf(stderr,
+                    "[Auto] KV-кэш -> q8_0 (FA включён, GPU). "
+                    "Экономия ~0.5 ГиБ VRAM при ctx 8192. "
+                    "K-shift заменён на hard-truncate (22.3).\n");
+            }
+        }
+
         if (params.verbose) {
             fprintf(stderr, "[Auto] n_predict=%d, batch_size=%d, "
                     "min_tokens=%d, n_keep=%s, "
@@ -5600,6 +5634,10 @@ int run(int argc, char** argv) {
                 lcparams.n_ctx, lcparams.n_batch, lcparams.n_ubatch);
     }
     lcparams.n_threads = params.n_threads;
+    // WHY: n_threads_batch оставался дефолтом llama.cpp (4 потока). На нём
+    // идёт пайплайн прайминга: декод user-хода, пересборка KV при
+    // reset/call_default, обработка логитов.
+    lcparams.n_threads_batch = params.n_threads;
 
     if (params.flash_attn_disable) {
         lcparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -6674,6 +6712,21 @@ int run(int argc, char** argv) {
         // ТЕРЯЛАСЬ. Оставляем ввод в очереди: он будет обработан
         // следующей итерацией, после завершения продолженного хода.
         if (!force_speak) {
+            // Стабилизация вставки: строки кладутся в очередь по одной, и без
+            // паузы внешний цикл успевал забрать очередь между строками
+            // многострочной вставки — текст резался на несколько ходов.
+            // 60 мс достаточно, чтобы вставка «доехала» целиком, и почти
+            // незаметно для одиночной строки. Голосовой путь (23.2) не задет.
+            {
+                bool has_queued = false;
+                {
+                    std::lock_guard<std::mutex> lock(input_mutex);
+                    has_queued = !input_queue.empty();
+                }
+                if (has_queued) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
+            }
             std::lock_guard<std::mutex> lock(input_mutex);
             if (!input_queue.empty()) {
                 std::string buffer;
@@ -7607,6 +7660,13 @@ int run(int argc, char** argv) {
                             }
                         }
                         delete_ok = true;
+                        // WHY: фраза удалённого хода больше не соответствует
+                        // границе past_prev_arr.back(). Без очистки следующий
+                        // «перегенерируй» откатил бы KV к ПРЕДЫДУЩЕЙ границе,
+                        // а в user turn вернул бы фразу УДАЛЁННОГО хода.
+                        // П2 (23.13) требует непустой text_heard_prev: с пустым
+                        // regen честно ответит «Нечего переделывать».
+                        text_heard_prev.clear();
                     }
                 }
                 last_command_time = std::chrono::steady_clock::now();
@@ -8130,6 +8190,43 @@ int run(int argc, char** argv) {
             // При barge-in сохраняем снимок для auto-continue — но ТОЛЬКО
             // если embd_inp.size() == n_past (синхронизировано).
             {
+                // Клавиатурный «стоп» во время генерации. Раньше input_queue
+                // потреблялся только внешним циклом (23.3), который во время
+                // генерации не работает: набранное «стоп» ждало конца ответа.
+                // Голосовой «стоп» и Ctrl+Space этот пробел закрывали,
+                // клавиатура — нет. Семантика — как MANUAL_STOP в 23.9: из
+                // очереди вынимаем ТОЛЬКО стоп-фразы (is_stop_command держит
+                // лимиты <=4 слов / <=32 символов, длинный текст не сработает),
+                // остальной ввод остаётся ждать следующей итерации внешнего
+                // цикла. Реплика «стоп» не печатается — ровно как у хоткея
+                // во время генерации (23.16.3).
+                {
+                    bool stop_from_keyboard = false;
+                    {
+                        std::lock_guard<std::mutex> lock(input_mutex);
+                        if (!input_queue.empty()) {
+                            std::queue<std::string> keep;
+                            while (!input_queue.empty()) {
+                                std::string line = std::move(input_queue.front());
+                                input_queue.pop();
+                                if (!stop_from_keyboard) {
+                                    std::string line_lower = LowerCase(line);
+                                    trim(line_lower);
+                                    if (is_stop_command(line_lower)) {
+                                        stop_from_keyboard = true;
+                                        continue;
+                                    }
+                                }
+                                keep.push(std::move(line));
+                            }
+                            input_queue.swap(keep);
+                        }
+                    }
+                    if (stop_from_keyboard) {
+                        g_interrupt_reason.store(InterruptReason::MANUAL_STOP);
+                        g_interrupt_processed.store(true);
+                    }
+                }
                 InterruptReason reason = g_interrupt_reason.load();
                 if (reason != InterruptReason::NONE) {
                     g_cancel_tts_requests.store(true);
@@ -9685,8 +9782,23 @@ int run(int argc, char** argv) {
                     bool run_loop_check =
                         (loop_check_counter % LOOP_CHECK_INTERVAL == 0);
                     if (run_loop_check) {
+                        // Оптимизация: разбиваем на символы только хвост окна
+                        // (384 байта — не меньше 128 символов и для кириллицы).
+                        // Ниже окно всё равно усекается до 128 символов, а
+                        // цикл (count>=4, len<=12) целиком лежит в хвосте —
+                        // результат детекции идентичен, аллокаций в разы меньше.
+                        std::string loop_window = antiprompt_accumulator;
+                        if (loop_window.size() > 384) {
+                            size_t cut = loop_window.size() - 384;
+                            while (cut < loop_window.size() &&
+                                   (static_cast<unsigned char>(loop_window[cut])
+                                        & 0xC0) == 0x80) {
+                                ++cut;
+                            }
+                            loop_window = loop_window.substr(cut);
+                        }
                         std::vector<std::string> recent_chars =
-                            utf8_split_chars(antiprompt_accumulator);
+                            utf8_split_chars(loop_window);
                         
                         const size_t RECENT_N = recent_chars.size();
                         if (RECENT_N > 128) {
@@ -10132,4 +10244,4 @@ int main(int argc, const char** argv_UTF8) {
     });
     return run(argc, argv_UTF8);
 }
-#endif   
+#endif   
